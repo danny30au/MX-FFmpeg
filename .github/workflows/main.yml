@@ -6,6 +6,10 @@ on:
     tags:
       - "v*.*.*"
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   build-arm64:
     runs-on: ubuntu-latest
@@ -22,19 +26,42 @@ jobs:
         with:
           ndk-version: r30
 
-      - name: upgrade armv8-a to armv9-a
+      - name: upgrade armv8 target flags to Tensor G5 armv9.2-a
         run: |
-          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i "s/-march=armv8-a/-march=armv9-a+crypto+dotprod+i8mm+sve2 -mtune=cortex-x4 -msve-vector-bits=128/g" {} +' build.sh
+          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/-march=armv9.2-a+crypto+fp16+bf16+dotprod+i8mm+sve2 -mtune=cortex-a725 -msve-vector-bits=128/g" {} +' build.sh
 
       - name: build arm64 codec
         run: ./build.sh --arm64
         shell: bash
         env:
-          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--undefined-version"
-          CFLAGS: "-O3 -march=armv9-a+crypto+dotprod+i8mm+sve2 -mtune=cortex-x4 -msve-vector-bits=128 -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
-          CXXFLAGS: "-O3 -march=armv9-a+crypto+dotprod+i8mm+sve2 -mtune=cortex-x4 -msve-vector-bits=128 -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
+          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version"
+          CFLAGS: "-O3 -march=armv9.2-a+crypto+fp16+bf16+dotprod+i8mm+sve2 -mtune=cortex-a725 -msve-vector-bits=128 -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
+          CXXFLAGS: "-O3 -march=armv9.2-a+crypto+fp16+bf16+dotprod+i8mm+sve2 -mtune=cortex-a725 -msve-vector-bits=128 -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
           EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
+
+      - name: audit arm64 ELF alignment and ARMv9 instructions
+        if: success()
+        shell: bash
+        run: |
+          LLVM_BIN=$(dirname "$(find /opt/hostedtoolcache/ndk -name "llvm-readelf" | head -n 1)")
+          for zip_file in output/*.zip; do
+            [[ "$zip_file" == *"aio"* ]] && continue
+            mkdir -p verify_work
+            unzip -q "$zip_file" -d verify_work/
+            for f in verify_work/libffmpeg.mx.so*; do
+              [ -e "$f" ] || continue
+              ls -lh "$f"
+              file "$f"
+              echo "=== PT_LOAD Alignment (expect 0x4000 for 16KB) ==="
+              "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10
+              "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
+              echo "DotProd/I8MM ops: $(grep -cE '[[:space:]](sdot|udot|smmla|ummla)[[:space:]]' /tmp/disasm.txt || true)"
+              echo "SVE/SVE2 ops:     $(grep -cE '[[:space:],]z[0-9]+\.' /tmp/disasm.txt || true)"
+              rm -f /tmp/disasm.txt
+            done
+            rm -rf verify_work
+          done
 
       - name: dump ffmpeg config.log on failure
         if: failure()
