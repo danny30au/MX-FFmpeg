@@ -26,25 +26,41 @@ jobs:
         with:
           ndk-version: r30
 
-      - name: upgrade armv8 target flags to Tensor G5 armv9.2-a
+      - name: patch build-ffmpeg.sh and Meson dav1d build flags
         run: |
-          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/-march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128/g" {} +' build.sh
+          ARMV9_FLAGS="-march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128"
+          # Patch FFmpeg build script before execution
+          sed -i "/build-ffmpeg.sh/i find . -name \"build-ffmpeg.sh\" -exec sed -i -E \"s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV9_FLAGS/g; s/--enable-runtime-cpudetect//g; s|(\\\\.\\/configure[[:space:]]+)|\\\\1--enable-hardcoded-tables --disable-runtime-cpudetect --enable-lto=full |g\" {} +" build.sh
+          # Patch Meson setup calls (e.g., dav1d) and any Meson cross-files
+          find . -type f -name "*.sh" -exec sed -i -E 's|(meson[[:space:]]+setup[[:space:]]+)|\1-Db_lto=true -Doptimization=3 |g' {} +
+          find . -type f \( -name "*cross*.txt" -o -name "*meson*.ini" \) -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV9_FLAGS/g" {} +
 
       - name: build arm64 codec
-        run: ./build.sh --arm64
         shell: bash
+        run: |
+          LLVM_BIN=$(dirname "$(find /opt/hostedtoolcache/ndk -name "llvm-ar" | head -n 1)")
+          export PATH="$LLVM_BIN:$PATH"
+          export AR="$LLVM_BIN/llvm-ar"
+          export NM="$LLVM_BIN/llvm-nm"
+          export RANLIB="$LLVM_BIN/llvm-ranlib"
+          ./build.sh --arm64
         env:
-          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version"
+          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,--lto-partitions=1 -Wl,--pack-dyn-relocs=android+relr -Wl,-z,max-page-size=16384 -Wl,--undefined-version"
           CFLAGS: "-O3 -march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128 -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
           CXXFLAGS: "-O3 -march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128 -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
-          EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
-          EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
+          EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -fno-plt -fmerge-all-constants -ffp-contract=fast -fno-math-errno -falign-loops=16 -falign-functions=32"
+          EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -fno-plt -fmerge-all-constants -ffp-contract=fast -fno-math-errno -falign-loops=16 -falign-functions=32"
 
-      - name: audit arm64 ELF alignment and ARMv9 instructions
+      - name: audit arm64 ELF alignment, ARMv9 instructions, and flags
         if: success()
         shell: bash
         run: |
           LLVM_BIN=$(dirname "$(find /opt/hostedtoolcache/ndk -name "llvm-readelf" | head -n 1)")
+          echo "=== Verifying FFmpeg config.h ==="
+          CONFIG_H=$(find . -name "config.h" | head -n 1)
+          if [ -n "$CONFIG_H" ]; then
+            grep -E "CONFIG_HARDCODED_TABLES|CONFIG_RUNTIME_CPUDETECT|FFMPEG_CONFIGURATION" "$CONFIG_H" || true
+          fi
           for zip_file in output/*.zip; do
             [[ "$zip_file" == *"aio"* ]] && continue
             mkdir -p verify_work
@@ -55,6 +71,10 @@ jobs:
               file "$f"
               echo "=== PT_LOAD Alignment (expect 0x4000 for 16KB) ==="
               "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10
+              echo "=== Dynamic Relocation Packing (expect RELR / ANDROID_RELA) ==="
+              "$LLVM_BIN/llvm-readelf" -d "$f" | grep -E "RELR|ANDROID_REL" || true
+              echo "=== Embedded FFmpeg Configure Flags ==="
+              strings "$f" | grep -E -- "--enable-hardcoded-tables|--disable-runtime-cpudetect|--enable-lto" | head -n 5 || true
               "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
               echo "DotProd/I8MM ops:    $(grep -cE '[[:space:]](sdot|udot|smmla|ummla)[[:space:]]' /tmp/disasm.txt || true)"
               echo "SVE/SVE2 ops:        $(grep -cE '[[:space:],]z[0-9]+\.' /tmp/disasm.txt || true)"
