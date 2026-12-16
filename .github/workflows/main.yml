@@ -18,7 +18,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: install build tools
-        run: sudo apt update && sudo apt install -y nasm meson ninja-build unzip file
+        run: sudo apt update && sudo apt install -y cmake nasm meson ninja-build pkg-config unzip file
 
       - name: setting up NDK
         uses: nttld/setup-ndk@v1
@@ -26,11 +26,33 @@ jobs:
         with:
           ndk-version: r30
 
-      - name: patch build-ffmpeg.sh and Meson dav1d build flags
+      - name: build static libsoxr for arm64
+        shell: bash
+        run: |
+          NDK_ROOT=$(dirname "$(dirname "$(find /opt/hostedtoolcache/ndk -name "android.toolchain.cmake" | head -n 1)")")
+          git clone --depth 1 https://git.code.sf.net/p/soxr/code soxr-src
+          cmake -S soxr-src -B soxr-build -G Ninja \
+            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DANDROID_ABI=arm64-v8a \
+            -DANDROID_PLATFORM=android-24 \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/soxr-install" \
+            -DBUILD_SHARED_LIBS=OFF \
+            -DBUILD_TESTS=OFF \
+            -DBUILD_EXAMPLES=OFF \
+            -DWITH_OPENMP=OFF \
+            -DWITH_LSR_BINDINGS=OFF \
+            -DCMAKE_C_FLAGS="-O3 -march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128 -flto=full -fPIC"
+          cmake --build soxr-build --parallel
+          cmake --install soxr-build
+
+      - name: patch build-ffmpeg.sh, Meson dav1d, and default libsoxr engine
         run: |
           ARMV9_FLAGS="-march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128"
           # Patch FFmpeg build script before execution
-          sed -i "/build-ffmpeg.sh/i find . -name \"build-ffmpeg.sh\" -exec sed -i -E \"s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV9_FLAGS/g; s/--enable-runtime-cpudetect//g; s|(\\\\.\\/configure[[:space:]]+)|\\\\1--enable-hardcoded-tables --disable-runtime-cpudetect --enable-lto=full |g\" {} +" build.sh
+          sed -i "/build-ffmpeg.sh/i find . -name \"build-ffmpeg.sh\" -exec sed -i -E \"s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV9_FLAGS/g; s/--enable-runtime-cpudetect//g; s|(\\\\.\\/configure[[:space:]]+)|\\\\1--enable-hardcoded-tables --disable-runtime-cpudetect --enable-lto=full --enable-libsoxr |g\" {} +" build.sh
+          # Force libsoxr as the default resampler engine in libswresample
+          sed -i '/build-ffmpeg.sh/i find . -path "*libswresample/options.c" -exec sed -i -E "s/(\\{\\.i64=0\\}, 0, SWR_ENGINE_NB-1)/{.i64=SWR_ENGINE_SOXR}, 0, SWR_ENGINE_NB-1/g" {} +' build.sh
           # Patch Meson setup calls (e.g., dav1d) and any Meson cross-files
           find . -type f -name "*.sh" -exec sed -i -E 's|(meson[[:space:]]+setup[[:space:]]+)|\1-Db_lto=true -Doptimization=3 |g' {} +
           find . -type f \( -name "*cross*.txt" -o -name "*meson*.ini" \) -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV9_FLAGS/g" {} +
@@ -43,6 +65,9 @@ jobs:
           export AR="$LLVM_BIN/llvm-ar"
           export NM="$LLVM_BIN/llvm-nm"
           export RANLIB="$LLVM_BIN/llvm-ranlib"
+          export PKG_CONFIG_PATH="$GITHUB_WORKSPACE/soxr-install/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
+          export CFLAGS="$CFLAGS -I$GITHUB_WORKSPACE/soxr-install/include"
+          export LDFLAGS="$LDFLAGS -L$GITHUB_WORKSPACE/soxr-install/lib"
           ./build.sh --arm64
         env:
           LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,--lto-partitions=1 -Wl,--pack-dyn-relocs=android+relr -Wl,-z,max-page-size=16384 -Wl,--undefined-version"
@@ -51,7 +76,7 @@ jobs:
           EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -fno-plt -fmerge-all-constants -ffp-contract=fast -fno-math-errno -falign-loops=16 -falign-functions=32"
           EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -fno-plt -fmerge-all-constants -ffp-contract=fast -fno-math-errno -falign-loops=16 -falign-functions=32"
 
-      - name: audit arm64 ELF alignment, ARMv9 instructions, and flags
+      - name: audit arm64 ELF alignment, ARMv9 instructions, and libsoxr
         if: success()
         shell: bash
         run: |
@@ -59,7 +84,7 @@ jobs:
           echo "=== Verifying FFmpeg config.h ==="
           CONFIG_H=$(find . -name "config.h" | head -n 1)
           if [ -n "$CONFIG_H" ]; then
-            grep -E "CONFIG_HARDCODED_TABLES|CONFIG_RUNTIME_CPUDETECT|FFMPEG_CONFIGURATION" "$CONFIG_H" || true
+            grep -E "CONFIG_HARDCODED_TABLES|CONFIG_RUNTIME_CPUDETECT|CONFIG_LIBSOXR|FFMPEG_CONFIGURATION" "$CONFIG_H" || true
           fi
           for zip_file in output/*.zip; do
             [[ "$zip_file" == *"aio"* ]] && continue
@@ -73,8 +98,8 @@ jobs:
               "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10
               echo "=== Dynamic Relocation Packing (expect RELR / ANDROID_RELA) ==="
               "$LLVM_BIN/llvm-readelf" -d "$f" | grep -E "RELR|ANDROID_REL" || true
-              echo "=== Embedded FFmpeg Configure Flags ==="
-              strings "$f" | grep -E -- "--enable-hardcoded-tables|--disable-runtime-cpudetect|--enable-lto" | head -n 5 || true
+              echo "=== libsoxr Linkage Check ==="
+              "$LLVM_BIN/llvm-nm" -D "$f" 2>/dev/null | grep -i soxr | head -n 5 || strings "$f" | grep -i "soxr" | head -n 5 || true
               "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
               echo "DotProd/I8MM ops:    $(grep -cE '[[:space:]](sdot|udot|smmla|ummla)[[:space:]]' /tmp/disasm.txt || true)"
               echo "SVE/SVE2 ops:        $(grep -cE '[[:space:],]z[0-9]+\.' /tmp/disasm.txt || true)"
