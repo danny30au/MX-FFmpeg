@@ -29,11 +29,14 @@ jobs:
       - name: build static libsoxr for arm64
         shell: bash
         run: |
-          NDK_ROOT=$(dirname "$(dirname "$(find /opt/hostedtoolcache/ndk -name "android.toolchain.cmake" | head -n 1)")")
+          TOOLCHAIN_FILE=$(find /opt/hostedtoolcache/ndk -name "android.toolchain.cmake" | head -n 1)
+          NINJA_BIN=$(command -v ninja)
+          echo "Using toolchain: $TOOLCHAIN_FILE"
           git clone --depth 1 https://git.code.sf.net/p/soxr/code soxr-src
           cmake -S soxr-src -B soxr-build -G Ninja \
             -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_TOOLCHAIN_FILE="$NDK_ROOT/build/cmake/android.toolchain.cmake" \
+            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
+            -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
             -DANDROID_ABI=arm64-v8a \
             -DANDROID_PLATFORM=android-24 \
             -DCMAKE_BUILD_TYPE=Release \
