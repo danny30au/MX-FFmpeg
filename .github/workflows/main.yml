@@ -269,24 +269,19 @@ jobs:
           #!/usr/bin/env bash
           if [ -n "${ARMV92_FLAGS:-}" ]; then
             python3 - "${ARMV92_FLAGS}" <<'PY'
-          import os, pathlib, re, sys
+          import os, pathlib, sys
 
-          flags = sys.argv[1]
+          flags = sys.argv[1].split()
           sentinel = "# MX_ARMV92_SCRUBBED\n"
-          roots = []
-          for cand in (os.getcwd(), os.environ.get("GITHUB_WORKSPACE", "")):
-              if cand and cand not in roots:
-                  roots.append(cand)
-
+          roots = [p for p in (os.getcwd(), os.environ.get("GITHUB_WORKSPACE", "")) if p]
           seen = set()
+
           for root in roots:
               root_path = pathlib.Path(root)
               if not root_path.exists():
                   continue
               for cfg in root_path.rglob("config.mak"):
-                  if cfg.parent.name != "ffbuild":
-                      continue
-                  if "ffmpeg" not in str(cfg).lower():
+                  if cfg.parent.name != "ffbuild" or "ffmpeg" not in str(cfg).lower():
                       continue
                   real_cfg = str(cfg.resolve())
                   if real_cfg in seen:
@@ -295,18 +290,23 @@ jobs:
                   src = cfg.read_text(encoding="utf-8")
                   if src.startswith(sentinel):
                       continue
-                  def scrub_val(line: str) -> str:
-                      key, eq, val = line.partition("=")
-                      if not eq or key not in ("CFLAGS", "ASFLAGS", "LDFLAGS"):
-                          return line
-                      tokens = [
-                          t for t in val.split()
-                          if not t.startswith("-march=armv8") and t != "-O2"
-                      ]
-                      return f"{key}={eq_fill}" if False else f"{key}={eq}{' '.join(tokens)}"
-                  upd = "\n".join(scrub_val(l) for l in src.splitlines())
-                  if src.endswith("\n"):
-                      upd += "\n"
+
+                  out_lines = []
+                  for line in src.splitlines():
+                      key, sep, val = line.partition("=")
+                      if not sep or key not in ("CFLAGS", "ASFLAGS", "LDFLAGS"):
+                          out_lines.append(line)
+                          continue
+                      tokens = [t for t in val.split() if not t.startswith("-march=armv8") and t != "-O2"]
+                      if key in ("CFLAGS", "ASFLAGS"):
+                          if "-O3" not in tokens:
+                              tokens = ["-O3"] + tokens
+                          for fl in flags:
+                              if fl not in tokens:
+                                  tokens.append(fl)
+                      out_lines.append(f"{key}={' '.join(tokens)}")
+
+                  upd = "\n".join(out_lines) + ("\n" if src.endswith("\n") else "")
                   cfg.write_text(sentinel + upd, encoding="utf-8")
           PY
           fi
