@@ -10,6 +10,11 @@ concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
   cancel-in-progress: true
 
+env:
+  NDK_VERSION: r31-beta1
+  NDK_SHA1: 2447e89ff0cba8cfd78a8d9cc5030a8fb9c20c40
+  ARMV92_FLAGS: "-march=armv9.2-a+crypto+sha3+sm4+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-aes+sve2-bitperm+sve2-sha3+sve2-sm4 -mtune=cortex-a725 -msve-vector-bits=128"
+
 jobs:
   build-arm64:
     runs-on: ubuntu-latest
@@ -18,77 +23,51 @@ jobs:
         uses: actions/checkout@v4
 
       - name: install build tools
-        run: sudo apt update && sudo apt install -y cmake nasm meson ninja-build pkg-config unzip file
+        run: sudo apt update && sudo apt install -y nasm meson ninja-build unzip file curl
 
-      - name: setting up NDK
-        uses: nttld/setup-ndk@v1
-        id: setup-ndk
-        with:
-          ndk-version: r30
-
-      - name: build static libsoxr for arm64
+      - name: download and set up NDK r31 Beta 1
         shell: bash
         run: |
-          TOOLCHAIN_FILE=$(find /opt/hostedtoolcache/ndk -name "android.toolchain.cmake" | head -n 1)
-          NINJA_BIN=$(command -v ninja)
-          echo "Using toolchain: $TOOLCHAIN_FILE"
-          git clone --depth 1 https://git.code.sf.net/p/soxr/code soxr-src
-          cmake -S soxr-src -B soxr-build -G Ninja \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_TOOLCHAIN_FILE="$TOOLCHAIN_FILE" \
-            -DCMAKE_MAKE_PROGRAM="$NINJA_BIN" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-24 \
-            -DCMAKE_BUILD_TYPE=Release \
-            -DCMAKE_INSTALL_PREFIX="$GITHUB_WORKSPACE/soxr-install" \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DBUILD_TESTS=OFF \
-            -DBUILD_EXAMPLES=OFF \
-            -DWITH_OPENMP=OFF \
-            -DWITH_LSR_BINDINGS=OFF \
-            -DCMAKE_C_FLAGS="-O3 -march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128 -flto=full -fPIC"
-          cmake --build soxr-build --parallel
-          cmake --install soxr-build
+          NDK_ZIP="android-ndk-${NDK_VERSION}-linux-x86_64.zip"
+          NDK_DIR="$RUNNER_TEMP/android-ndk-${NDK_VERSION}"
+          curl -fsSL -o "$RUNNER_TEMP/$NDK_ZIP" "https://dl.google.com/android/repository/$NDK_ZIP"
+          echo "${NDK_SHA1}  $RUNNER_TEMP/$NDK_ZIP" | sha1sum -c -
+          unzip -q "$RUNNER_TEMP/$NDK_ZIP" -d "$RUNNER_TEMP"
+          rm -f "$RUNNER_TEMP/$NDK_ZIP"
+          cat "$NDK_DIR/source.properties"
+          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+          echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "ANDROID_NDK=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "NDK=$NDK_DIR" >> "$GITHUB_ENV"
+          echo "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
-      - name: patch build-ffmpeg.sh, Meson dav1d, and default libsoxr engine
+      - name: patch build.sh for Tensor G5 ARMv9.2-A and NDK r31 API 23+
+        shell: bash
         run: |
-          ARMV9_FLAGS="-march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128"
-          # Patch FFmpeg build script before execution
-          sed -i "/build-ffmpeg.sh/i find . -name \"build-ffmpeg.sh\" -exec sed -i -E \"s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV9_FLAGS/g; s/--enable-runtime-cpudetect//g; s|(\\\\.\\/configure[[:space:]]+)|\\\\1--enable-hardcoded-tables --disable-runtime-cpudetect --enable-lto=full --enable-libsoxr |g\" {} +" build.sh
-          # Force libsoxr as the default resampler engine in libswresample
-          sed -i '/build-ffmpeg.sh/i find . -path "*libswresample/options.c" -exec sed -i -E "s/(\\{\\.i64=0\\}, 0, SWR_ENGINE_NB-1)/{.i64=SWR_ENGINE_SOXR}, 0, SWR_ENGINE_NB-1/g" {} +' build.sh
-          # Patch Meson setup calls (e.g., dav1d) and any Meson cross-files
-          find . -type f -name "*.sh" -exec sed -i -E 's|(meson[[:space:]]+setup[[:space:]]+)|\1-Db_lto=true -Doptimization=3 |g' {} +
-          find . -type f \( -name "*cross*.txt" -o -name "*meson*.ini" \) -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV9_FLAGS/g" {} +
+          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV92_FLAGS/g; s/android21-clang/android23-clang/g; s/android22-clang/android23-clang/g" {} +' build.sh
 
       - name: build arm64 codec
+        run: ./build.sh --arm64
         shell: bash
-        run: |
-          LLVM_BIN=$(dirname "$(find /opt/hostedtoolcache/ndk -name "llvm-ar" | head -n 1)")
-          export PATH="$LLVM_BIN:$PATH"
-          export AR="$LLVM_BIN/llvm-ar"
-          export NM="$LLVM_BIN/llvm-nm"
-          export RANLIB="$LLVM_BIN/llvm-ranlib"
-          export PKG_CONFIG_PATH="$GITHUB_WORKSPACE/soxr-install/lib/pkgconfig:${PKG_CONFIG_PATH:-}"
-          export CFLAGS="$CFLAGS -I$GITHUB_WORKSPACE/soxr-install/include"
-          export LDFLAGS="$LDFLAGS -L$GITHUB_WORKSPACE/soxr-install/lib"
-          ./build.sh --arm64
         env:
-          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,--lto-partitions=1 -Wl,--pack-dyn-relocs=android+relr -Wl,-z,max-page-size=16384 -Wl,--undefined-version"
-          CFLAGS: "-O3 -march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128 -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
-          CXXFLAGS: "-O3 -march=armv9.2-a+crypto+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-bitperm -mtune=cortex-a725 -msve-vector-bits=128 -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
-          EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -fno-plt -fmerge-all-constants -ffp-contract=fast -fno-math-errno -falign-loops=16 -falign-functions=32"
-          EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -fno-plt -fmerge-all-constants -ffp-contract=fast -fno-math-errno -falign-loops=16 -falign-functions=32"
+          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version"
+          CFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
+          CXXFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
+          ASFLAGS: "${{ env.ARMV92_FLAGS }}"
+          EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
+          EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
 
-      - name: audit arm64 ELF alignment, ARMv9 instructions, and libsoxr
+      - name: audit NDK r31 config.h, ELF alignment, and ARMv9.2-A ops
         if: success()
         shell: bash
         run: |
-          LLVM_BIN=$(dirname "$(find /opt/hostedtoolcache/ndk -name "llvm-readelf" | head -n 1)")
-          echo "=== Verifying FFmpeg config.h ==="
-          CONFIG_H=$(find . -name "config.h" | head -n 1)
+          LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" | head -n 1 || true)
           if [ -n "$CONFIG_H" ]; then
-            grep -E "CONFIG_HARDCODED_TABLES|CONFIG_RUNTIME_CPUDETECT|CONFIG_LIBSOXR|FFMPEG_CONFIGURATION" "$CONFIG_H" || true
+            echo "=== FFmpeg config.h ISA macros ==="
+            grep -E "HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? " "$CONFIG_H" || true
           fi
           for zip_file in output/*.zip; do
             [[ "$zip_file" == *"aio"* ]] && continue
@@ -98,16 +77,13 @@ jobs:
               [ -e "$f" ] || continue
               ls -lh "$f"
               file "$f"
-              echo "=== PT_LOAD Alignment (expect 0x4000 for 16KB) ==="
+              echo "=== PT_LOAD Alignment (expect 0x4000) ==="
               "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10
-              echo "=== Dynamic Relocation Packing (expect RELR / ANDROID_RELA) ==="
-              "$LLVM_BIN/llvm-readelf" -d "$f" | grep -E "RELR|ANDROID_REL" || true
-              echo "=== libsoxr Linkage Check ==="
-              "$LLVM_BIN/llvm-nm" -D "$f" 2>/dev/null | grep -i soxr | head -n 5 || strings "$f" | grep -i "soxr" | head -n 5 || true
               "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
-              echo "DotProd/I8MM ops:    $(grep -cE '[[:space:]](sdot|udot|smmla|ummla)[[:space:]]' /tmp/disasm.txt || true)"
+              echo "DotProd/I8MM ops:    $(grep -cE '[[:space:]](sdot|udot|smmla|ummla|usmmla)[[:space:]]' /tmp/disasm.txt || true)"
               echo "SVE/SVE2 ops:        $(grep -cE '[[:space:],]z[0-9]+\.' /tmp/disasm.txt || true)"
-              echo "FP16FML/BitPerm ops: $(grep -cE '[[:space:]](fmlal|fmlsl|fmlal2|fmlsl2|bdep|bext)[[:space:]]' /tmp/disasm.txt || true)"
+              echo "FP16FML/BitPerm ops: $(grep -cE '[[:space:]](fmlal|fmlsl|fmlal2|fmlsl2|bdep|bext|bgrp)[[:space:]]' /tmp/disasm.txt || true)"
+              echo "AES/SHA3/SM4 ops:    $(grep -cE '[[:space:]](aesd|aese|aesimc|aesmc|rax1|sm4e|sm4ekey)[[:space:]]' /tmp/disasm.txt || true)"
               rm -f /tmp/disasm.txt
             done
             rm -rf verify_work
