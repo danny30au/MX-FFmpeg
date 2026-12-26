@@ -13,6 +13,7 @@ concurrency:
 env:
   NDK_VERSION: r31-beta1
   NDK_SHA1: 2447e89ff0cba8cfd78a8d9cc5030a8fb9c20c40
+  DAV1D_VERSION: "1.5.5"
   ARMV92_FLAGS: "-march=armv9.2-a+crypto+sha3+sm4+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-aes+sve2-bitperm+sve2-sha3+sve2-sm4 -mtune=cortex-a725 -msve-vector-bits=128"
 
 jobs:
@@ -23,7 +24,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: install build tools
-        run: sudo apt update && sudo apt install -y nasm meson ninja-build unzip file curl
+        run: sudo apt update && sudo apt install -y nasm meson ninja-build pkg-config unzip file curl git
 
       - name: download and set up NDK r31 Beta 1
         shell: bash
@@ -43,31 +44,113 @@ jobs:
           echo "NDK=$NDK_DIR" >> "$GITHUB_ENV"
           echo "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
 
-      - name: patch build.sh for Tensor G5 ARMv9.2-A and NDK r31 API 23+
+      - name: build static dav1d 1.5.5 with Tensor G5 ARMv9.2-A flags
         shell: bash
         run: |
-          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV92_FLAGS/g; s/android21-clang/android23-clang/g; s/android22-clang/android23-clang/g" {} +' build.sh
+          DAV1D_SRC="$RUNNER_TEMP/dav1d-src"
+          DAV1D_BUILD="$RUNNER_TEMP/dav1d-build"
+          DAV1D_PREFIX="$RUNNER_TEMP/dav1d-install"
+          git clone --depth 1 --branch "${DAV1D_VERSION}" https://code.videolan.org/videolan/dav1d.git "$DAV1D_SRC"
+          {
+            cat <<'EOF'
+          [binaries]
+          c = 'aarch64-linux-android23-clang'
+          cpp = 'aarch64-linux-android23-clang++'
+          ar = 'llvm-ar'
+          nm = 'llvm-nm'
+          strip = 'llvm-strip'
+          pkgconfig = 'pkg-config'
+
+          [host_machine]
+          system = 'android'
+          cpu_family = 'aarch64'
+          cpu = 'aarch64'
+          endian = 'little'
+
+          [built-in options]
+          EOF
+            python3 -c "import os, shlex; flags = ['-O3', '-fPIC', '-fomit-frame-pointer', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-signed-zeros', '-fno-trapping-math', '-ffp-contract=fast', '-falign-loops=32', '-falign-functions=64'] + shlex.split(os.environ['ARMV92_FLAGS']); print('c_args = [' + ', '.join(repr(f) for f in flags) + ']')"
+          } > "$RUNNER_TEMP/aarch64-android.meson"
+          meson setup "$DAV1D_BUILD" "$DAV1D_SRC" \
+            --cross-file "$RUNNER_TEMP/aarch64-android.meson" \
+            --prefix "$DAV1D_PREFIX" \
+            --libdir lib \
+            --buildtype=release \
+            --default-library=static \
+            -Db_lto=true \
+            -Denable_asm=true \
+            -Denable_tools=false \
+            -Denable_tests=false \
+            -Denable_examples=false \
+            -Denable_docs=false \
+            -Dtrim_dsp=true \
+            -Dstack_alignment=16
+          ninja -C "$DAV1D_BUILD"
+          ninja -C "$DAV1D_BUILD" install
+          echo "=== Installed dav1d.pc ==="
+          cat "$DAV1D_PREFIX/lib/pkgconfig/dav1d.pc"
+          ls -lh "$DAV1D_PREFIX/lib/libdav1d.a"
+          echo "DAV1D_PREFIX=$DAV1D_PREFIX" >> "$GITHUB_ENV"
+          echo "PKG_CONFIG_PATH=$DAV1D_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
+
+      - name: patch API 21/22 to 23 across build scripts and inspect dav1d
+        shell: bash
+        run: |
+          python3 - <<'PY'
+          import pathlib, re
+
+          targets = [pathlib.Path("build.sh")]
+          jni = pathlib.Path("src/jni")
+          if jni.is_dir():
+              targets += [
+                  p for p in jni.rglob("*")
+                  if p.is_file() and p.suffix in {".sh", ".mk"} and len(p.relative_to(jni).parts) <= 2
+              ]
+
+          patterns = [
+              (re.compile(r'(linux-android)2[12](?=[^0-9]|$)'), r'\g<1>23'),
+              (re.compile(r'(androideabi)2[12](?=[^0-9]|$)'), r'\g<1>23'),
+              (re.compile(r'(android-)2[12](?=[^0-9]|$)'), r'\g<1>23'),
+              (re.compile(r'\b((?:(?:min|android|arm64|target)_)?api(?:_level)?\s*=\s*["\']?)2[12]\b', re.I), r'\g<1>23'),
+          ]
+
+          for path in targets:
+              if not path.is_file():
+                  continue
+              orig = path.read_text(errors="surrogateescape")
+              updated = orig
+              for rx, repl in patterns:
+                  updated = rx.sub(repl, updated)
+              if updated != orig:
+                  path.write_text(updated, errors="surrogateescape")
+                  print(f"Patched API 21/22 -> 23 in {path}")
+          PY
+          echo "=== Remaining API 21/22 mentions (if any) ==="
+          grep -rnE "linux-android2[12]|androideabi2[12]|android-2[12]([^0-9]|$)" build.sh src/jni/*.sh 2>/dev/null || true
+          echo "=== Existing dav1d references in repo ==="
+          grep -rnE "dav1d|DAV1D" build.sh src/jni/*.sh 2>/dev/null | head -n 40 || true
+          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV92_FLAGS/g; s/(linux-android)2[12]([^0-9]|$)/\123\2/g; s/(android-)2[12]([^0-9]|$)/\123\2/g" {} +' build.sh
 
       - name: build arm64 codec
         run: ./build.sh --arm64
         shell: bash
         env:
-          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version"
-          CFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
-          CXXFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math"
+          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version -L${{ env.DAV1D_PREFIX }}/lib"
+          CFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math -I${{ env.DAV1D_PREFIX }}/include"
+          CXXFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math -I${{ env.DAV1D_PREFIX }}/include"
           ASFLAGS: "${{ env.ARMV92_FLAGS }}"
           EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
 
-      - name: audit NDK r31 config.h, ELF alignment, and ARMv9.2-A ops
+      - name: audit dav1d linkage, config.h, ELF alignment, and ARMv9.2-A ops
         if: success()
         shell: bash
         run: |
           LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" | head -n 1 || true)
           if [ -n "$CONFIG_H" ]; then
-            echo "=== FFmpeg config.h ISA macros ==="
-            grep -E "HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? " "$CONFIG_H" || true
+            echo "=== FFmpeg config.h ISA & libdav1d macros ==="
+            grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_LIBDAV1D )" "$CONFIG_H" || true
           fi
           for zip_file in output/*.zip; do
             [[ "$zip_file" == *"aio"* ]] && continue
@@ -77,6 +160,9 @@ jobs:
               [ -e "$f" ] || continue
               ls -lh "$f"
               file "$f"
+              echo "=== dav1d symbols / version check ==="
+              "$LLVM_BIN/llvm-nm" "$f" 2>/dev/null | grep -i "dav1d" | head -n 10 || true
+              strings "$f" | grep -E "dav1d|1\.5\.5" | head -n 10 || true
               echo "=== PT_LOAD Alignment (expect 0x4000) ==="
               "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10
               "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
@@ -89,9 +175,16 @@ jobs:
             rm -rf verify_work
           done
 
-      - name: dump ffmpeg config.log on failure
+      - name: dump config.log errors on failure
         if: failure()
-        run: find . -name "config.log" -exec tail -n 50 {} +
+        shell: bash
+        run: |
+          find . -name "config.log" -print0 | while IFS= read -r -d '' log; do
+            echo "=== $log (error context) ==="
+            grep -n -C 5 -E "clang.*error:|ld(\.lld)?: error:|error:|cannot find|No such file|unsupported|unrecognized" "$log" | tail -n 80 || true
+            echo "=== $log (tail) ==="
+            tail -n 30 "$log"
+          done
 
       - name: save artifacts
         uses: actions/upload-artifact@v4
