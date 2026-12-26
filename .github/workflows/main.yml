@@ -248,6 +248,36 @@ jobs:
           EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
 
+      - name: inspect bundled FFmpeg version inside src tarball
+        if: always()
+        shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/debug-logs"
+          {
+            FFMPEG_DIR=$(find src -maxdepth 3 -type f -name "configure" -exec grep -l "ffmpeg" {} \; 2>/dev/null | head -n 1 | xargs -r dirname || true)
+            if [ -n "$FFMPEG_DIR" ]; then
+              echo "=== FFmpeg dir: $FFMPEG_DIR ==="
+              for f in RELEASE VERSION Changelog; do
+                [ -f "$FFMPEG_DIR/$f" ] && echo "--- $f ---" && head -n 10 "$FFMPEG_DIR/$f"
+              done
+              echo "--- Library versions ---"
+              grep -E "LIB(AVCODEC|AVFORMAT|AVUTIL|SWSCALE|SWRESAMPLE)_VERSION_(MAJOR|MINOR|MICRO)" \
+                "$FFMPEG_DIR"/libavcodec/version.h \
+                "$FFMPEG_DIR"/libavformat/version.h \
+                "$FFMPEG_DIR"/libavutil/version.h \
+                "$FFMPEG_DIR"/libswscale/version.h \
+                "$FFMPEG_DIR"/libswresample/version.h 2>/dev/null || true
+            else
+              echo "FFmpeg source directory not found under src/"
+            fi
+          } 2>&1 | tee "$RUNNER_TEMP/debug-logs/ffmpeg-version.txt"
+          {
+            echo "## Bundled FFmpeg Version"
+            echo '````text'
+            tail -c 10000 "$RUNNER_TEMP/debug-logs/ffmpeg-version.txt" || true
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
+
       - name: audit dav1d linkage, config.h, config.mak, ELF alignment, and ARMv9.2-A ops
         if: success()
         shell: bash
