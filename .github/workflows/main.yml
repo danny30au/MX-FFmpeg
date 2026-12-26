@@ -88,7 +88,6 @@ jobs:
           EOF
           chmod +x "$LLVM_BIN/clang"
           ln -s clang "$LLVM_BIN/clang++"
-          # Forward removed API 21/22 versioned compiler wrappers to API 23
           for api in 21 22; do
             for suffix in "" "++"; do
               target="$LLVM_BIN/aarch64-linux-android23-clang${suffix}"
@@ -166,7 +165,7 @@ jobs:
           echo "DAV1D_PREFIX=$DAV1D_PREFIX" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$DAV1D_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
-      - name: patch build.sh hooks for dav1d 1.5.5 and Tensor G5 ARMv9.2-A
+      - name: patch build.sh hooks for dav1d 1.5.5, ARMv9.2-A, and Vulkan probe
         shell: bash
         run: |
           python3 - <<'PY'
@@ -199,6 +198,16 @@ jobs:
 
           ffmpeg_hook = (
               'find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/${ARMV92_FLAGS}/g" {} +\n'
+              'FFMPEG_CFG=$(find src -maxdepth 4 -name "configure" -exec grep -l "ffmpeg" {} \\; 2>/dev/null | head -n 1 || true)\n'
+              'if [ -n "$FFMPEG_CFG" ]; then\n'
+              '  "$FFMPEG_CFG" --help 2>&1 | grep -iE "vulkan|shaderc|spirv" | tee "${RUNNER_TEMP}/debug-logs/vulkan-probe.txt" || true\n'
+              '  if grep -q -- "--enable-vulkan" "${RUNNER_TEMP}/debug-logs/vulkan-probe.txt"; then\n'
+              '    find . -name "build-ffmpeg.sh" -exec python3 -c "import pathlib, sys; p = pathlib.Path(sys.argv[1]); t = p.read_text(); p.write_text(t.replace(\\"./configure\\", \\"./configure --enable-vulkan\\", 1) if \\"--enable-vulkan\\" not in t and \\"./configure\\" in t else t)" {} \\;\n'
+              '    echo "vulkan_flag=enabled" | tee "${RUNNER_TEMP}/debug-logs/vulkan-patch.txt"\n'
+              '  else\n'
+              '    echo "vulkan_flag=unsupported" | tee "${RUNNER_TEMP}/debug-logs/vulkan-patch.txt"\n'
+              '  fi\n'
+              'fi\n'
           )
 
           def is_exec_line(s, name):
@@ -248,7 +257,7 @@ jobs:
           EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
 
-      - name: inspect bundled FFmpeg version inside src tarball
+      - name: inspect bundled FFmpeg version and Vulkan probe inside src tarball
         if: always()
         shell: bash
         run: |
@@ -270,9 +279,12 @@ jobs:
             else
               echo "FFmpeg source directory not found under src/"
             fi
+            echo "=== Vulkan probe & patch status ==="
+            [ -f "$RUNNER_TEMP/debug-logs/vulkan-patch.txt" ] && cat "$RUNNER_TEMP/debug-logs/vulkan-patch.txt" || echo "vulkan-patch.txt missing"
+            [ -f "$RUNNER_TEMP/debug-logs/vulkan-probe.txt" ] && cat "$RUNNER_TEMP/debug-logs/vulkan-probe.txt" || echo "No vulkan configure matches"
           } 2>&1 | tee "$RUNNER_TEMP/debug-logs/ffmpeg-version.txt"
           {
-            echo "## Bundled FFmpeg Version"
+            echo "## Bundled FFmpeg Version & Vulkan Probe"
             echo '````text'
             tail -c 10000 "$RUNNER_TEMP/debug-logs/ffmpeg-version.txt" || true
             echo '````'
@@ -287,8 +299,8 @@ jobs:
           {
             CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" | head -n 1 || true)
             if [ -n "$CONFIG_H" ]; then
-              echo "=== FFmpeg config.h ISA & libdav1d macros ($CONFIG_H) ==="
-              grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_LIBDAV1D )" "$CONFIG_H" || true
+              echo "=== FFmpeg config.h ISA, libdav1d & Vulkan macros ($CONFIG_H) ==="
+              grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_(LIBDAV1D|VULKAN) )" "$CONFIG_H" || true
             fi
             CONFIG_MAK=$(find . -name "config.mak" -ipath "*ffmpeg*" | head -n 1 || true)
             if [ -n "$CONFIG_MAK" ]; then
