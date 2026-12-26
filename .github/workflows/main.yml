@@ -307,17 +307,45 @@ jobs:
           mkdir -p "$RUNNER_TEMP/debug-logs" "$RUNNER_TEMP/bin"
           cat > "$RUNNER_TEMP/bin/make" <<'MAKEEOF'
           #!/usr/bin/env bash
-          CFG_MAK="src/jni/ffmpeg/ffbuild/config.mak"
-          if [ -f "$CFG_MAK" ] && [ -n "${ARMV92_FLAGS:-}" ]; then
-            python3 - "$CFG_MAK" "${ARMV92_FLAGS}" <<'PY'
-          import pathlib, re, sys
-          p = pathlib.Path(sys.argv[1])
-          flags = sys.argv[2]
-          s = p.read_text(encoding="utf-8")
-          s2 = re.sub(r"-march=armv8[0-9a-zA-Z.+_-]*", flags, s)
-          s2 = re.sub(r"(?m)^((?:CFLAGS|ASFLAGS)=.*?) -O2\b", r"\1 -O3", s2)
-          if s2 != s:
-              p.write_text(s2, encoding="utf-8")
+          if [ -n "${ARMV92_FLAGS:-}" ]; then
+            python3 - "${ARMV92_FLAGS}" <<'PY'
+          import os, pathlib, re, sys
+
+          flags = sys.argv[1]
+          roots = []
+          for cand in (os.getcwd(), os.environ.get("GITHUB_WORKSPACE", "")):
+              if cand and cand not in roots:
+                  roots.append(cand)
+
+          seen = set()
+          for root in roots:
+              root_path = pathlib.Path(root)
+              if not root_path.exists():
+                  continue
+              for cfg in root_path.rglob("config.mak"):
+                  if cfg.parent.name != "ffbuild":
+                      continue
+                  if "ffmpeg" not in str(cfg).lower():
+                      continue
+                  real_cfg = str(cfg.resolve())
+                  if real_cfg in seen:
+                      continue
+                  seen.add(real_cfg)
+                  src = cfg.read_text(encoding="utf-8")
+                  upd = src
+                  while True:
+                      nxt = re.sub(
+                          r"(?m)^((?:CFLAGS|ASFLAGS|LDFLAGS)=.*?)(?:\s+-march=\S+|\s+-O2)(?=(?:\s|$))",
+                          r"\1",
+                          upd,
+                      )
+                      if nxt == upd:
+                          break
+                      upd = nxt
+                  upd = re.sub(r"(?m)^((?:CFLAGS|ASFLAGS)=)", rf"\1 -O3 {flags}", upd)
+                  upd = re.sub(r"(?m)^(LDFLAGS=)", r"\1 -Wl,-O3", upd)
+                  if upd != src:
+                      cfg.write_text(upd, encoding="utf-8")
           PY
           fi
           exec /usr/bin/make "$@"
