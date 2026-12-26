@@ -25,7 +25,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: install build tools
-        run: sudo apt update && sudo apt install -y nasm meson ninja-build cmake pkg-config unzip file curl git
+        run: sudo apt update && sudo apt install -y nasm meson ninja-build cmake pkg-config patch unzip file curl git
 
       - name: download and set up NDK r31 Beta 1
         shell: bash
@@ -203,7 +203,7 @@ jobs:
           fi
           echo "SOXR_PREFIX=$SOXR_PREFIX" >> "$GITHUB_ENV"
 
-      - name: patch build.sh hooks for dav1d 1.6.0, libsoxr 0.1.3, and Tensor G5 ARMv9.2-A
+      - name: patch build.sh hooks for dav1d 1.6.0, libsoxr 0.1.3, ffmpeg patches, and ARMv9.2-A
         shell: bash
         run: |
           python3 - <<'PY'
@@ -234,6 +234,32 @@ jobs:
               'fi\n'
           )
 
+          ffmpeg_patch_hook = (
+              'FFMPEG_DIR="src/jni/ffmpeg"\n'
+              'PATCH_DIR="${GITHUB_WORKSPACE:-$PWD}/patches/arm64-4.2"\n'
+              'MARKER="${RUNNER_TEMP:-/tmp}/.ffmpeg_patches_applied"\n'
+              'if [ -d "$PATCH_DIR" ] && [ -d "$FFMPEG_DIR" ] && [ ! -f "$MARKER" ]; then\n'
+              '  shopt -s nullglob\n'
+              '  patches=("$PATCH_DIR"/*.patch)\n'
+              '  if [ "${#patches[@]}" -gt 0 ]; then\n'
+              '    mkdir -p "${RUNNER_TEMP:-/tmp}/debug-logs"\n'
+              '    : > "${RUNNER_TEMP:-/tmp}/debug-logs/applied-patches.txt"\n'
+              '    for p in "${patches[@]}"; do\n'
+              '      echo "=== Dry-run checking $(basename "$p") ==="\n'
+              '      if git -C "$FFMPEG_DIR" rev-parse --is-inside-work-tree >/dev/null 2>&1; then\n'
+              '        git -C "$FFMPEG_DIR" apply --check "$p"\n'
+              '        git -C "$FFMPEG_DIR" apply --whitespace=nowarn "$p"\n'
+              '      else\n'
+              '        patch --dry-run -d "$FFMPEG_DIR" -p1 < "$p"\n'
+              '        patch -d "$FFMPEG_DIR" -p1 --no-backup-if-mismatch < "$p"\n'
+              '      fi\n'
+              '      basename "$p" >> "${RUNNER_TEMP:-/tmp}/debug-logs/applied-patches.txt"\n'
+              '    done\n'
+              '    touch "$MARKER"\n'
+              '  fi\n'
+              'fi\n'
+          )
+
           ffmpeg_hook = (
               'find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/${ARMV92_FLAGS}/g" {} +\n'
               'find . -name "build-ffmpeg.sh" -exec python3 -c "import pathlib, sys; p = pathlib.Path(sys.argv[1]); t = p.read_text(); p.write_text(t.replace(\\"./configure\\", \\"./configure --enable-libsoxr\\", 1) if \\"--enable-libsoxr\\" not in t and \\"./configure\\" in t else t)" {} \\;\n'
@@ -252,6 +278,7 @@ jobs:
                   out.append(dav1d_hook)
                   dav1d_patched = True
               if not ffmpeg_patched and is_exec_line(stripped, "build-ffmpeg.sh"):
+                  out.append(ffmpeg_patch_hook)
                   out.append(ffmpeg_hook)
                   ffmpeg_patched = True
               out.append(line)
@@ -307,6 +334,10 @@ jobs:
                 "$FFMPEG_DIR"/libswresample/version.h 2>/dev/null || true
             else
               echo "FFmpeg source directory not found under src/"
+            fi
+            if [ -f "$RUNNER_TEMP/debug-logs/applied-patches.txt" ]; then
+              echo "--- Applied FFmpeg patches ---"
+              cat "$RUNNER_TEMP/debug-logs/applied-patches.txt"
             fi
           } 2>&1 | tee "$RUNNER_TEMP/debug-logs/ffmpeg-version.txt"
           {
