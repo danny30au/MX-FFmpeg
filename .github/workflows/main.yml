@@ -29,6 +29,7 @@ jobs:
       - name: download and set up NDK r31 Beta 1
         shell: bash
         run: |
+          mkdir -p "$RUNNER_TEMP/debug-logs"
           NDK_ZIP="android-ndk-${NDK_VERSION}-linux-x86_64.zip"
           NDK_DIR="$RUNNER_TEMP/android-ndk-${NDK_VERSION}"
           LLVM_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
@@ -37,11 +38,13 @@ jobs:
           echo "${NDK_SHA1}  $RUNNER_TEMP/$NDK_ZIP" | sha1sum -c -
           unzip -q "$RUNNER_TEMP/$NDK_ZIP" -d "$RUNNER_TEMP"
           rm -f "$RUNNER_TEMP/$NDK_ZIP"
-          cat "$NDK_DIR/source.properties"
-          echo "=== Available API levels in arm64 sysroot ==="
-          ls -1 "$SYSROOT/usr/lib/aarch64-linux-android" | grep -E '^[0-9]+$' | sort -n | tr '\n' ' '; echo
-          echo "=== Original clang / clang++ links ==="
-          ls -la "$LLVM_BIN/clang" "$LLVM_BIN/clang++"
+          {
+            cat "$NDK_DIR/source.properties"
+            echo "=== Available API levels in arm64 sysroot ==="
+            ls -1 "$SYSROOT/usr/lib/aarch64-linux-android" | grep -E '^[0-9]+$' | sort -n | tr '\n' ' '; echo
+            echo "=== Original clang / clang++ links ==="
+            ls -la "$LLVM_BIN/clang" "$LLVM_BIN/clang++"
+          } | tee "$RUNNER_TEMP/debug-logs/ndk-info.txt"
           REAL_CLANG="$(readlink -f "$LLVM_BIN/clang")"
           test -x "$REAL_CLANG"
           if [ "$REAL_CLANG" = "$LLVM_BIN/clang" ]; then
@@ -85,7 +88,7 @@ jobs:
           EOF
           chmod +x "$LLVM_BIN/clang"
           ln -s clang "$LLVM_BIN/clang++"
-          "$LLVM_BIN/clang" --version
+          "$LLVM_BIN/clang" --version | tee -a "$RUNNER_TEMP/debug-logs/ndk-info.txt"
           echo "=== Smoke test: android21 clamped to 23 + CRT lookup ==="
           "$LLVM_BIN/clang" -target aarch64-none-linux-android21 -print-file-name=crtbegin_dynamic.o
           printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/ndk_test.c"
@@ -114,7 +117,7 @@ jobs:
           ar = 'llvm-ar'
           nm = 'llvm-nm'
           strip = 'llvm-strip'
-          pkgconfig = 'pkg-config'
+          pkg-config = 'pkg-config'
 
           [host_machine]
           system = 'android'
@@ -143,8 +146,9 @@ jobs:
           ninja -C "$DAV1D_BUILD"
           ninja -C "$DAV1D_BUILD" install
           echo "=== Installed dav1d.pc ==="
-          cat "$DAV1D_PREFIX/lib/pkgconfig/dav1d.pc"
+          cat "$DAV1D_PREFIX/lib/pkgconfig/dav1d.pc" | tee "$RUNNER_TEMP/debug-logs/dav1d.pc"
           ls -lh "$DAV1D_PREFIX/lib/libdav1d.a"
+          [ -f "$DAV1D_BUILD/meson-logs/meson-log.txt" ] && cp "$DAV1D_BUILD/meson-logs/meson-log.txt" "$RUNNER_TEMP/debug-logs/dav1d-meson-log.txt" || true
           echo "DAV1D_PREFIX=$DAV1D_PREFIX" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$DAV1D_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
@@ -153,13 +157,13 @@ jobs:
         run: |
           echo "=== Where android21/API 21 is referenced before patch ==="
           grep -rnE "linux-android2[12]|androideabi2[12]|android-2[12]([^0-9]|$)|[A-Za-z0-9_]*(api|platform|sdk)[A-Za-z0-9_]*[[:space:]]*(:=|=|:-)[[:space:]]*[\"']?2[12]([^0-9]|$)" \
-            --exclude-dir=.git --exclude-dir='openssl-*' --exclude-dir=libsmb2 --exclude-dir=ffmpeg . 2>/dev/null | head -n 60 || true
+            --exclude-dir=.git --exclude-dir=.github --exclude-dir='openssl-*' --exclude-dir=libsmb2 --exclude-dir=ffmpeg . 2>/dev/null | head -n 60 || true
 
           python3 - <<'PY'
           import pathlib, re
 
           root = pathlib.Path(".")
-          skip_dirs = {".git", "libsmb2", "ffmpeg", "output"}
+          skip_dirs = {".git", ".github", "libsmb2", "ffmpeg", "output"}
           allowed_suffixes = {".sh", ".mk", ".env", ".inc", ".cfg", ".conf", ""}
 
           patterns = [
@@ -196,22 +200,34 @@ jobs:
 
           echo "=== Remaining API 21/22 mentions after patch ==="
           grep -rnE "linux-android2[12]|androideabi2[12]|android-2[12]([^0-9]|$)" \
-            --exclude-dir=.git --exclude-dir='openssl-*' --exclude-dir=libsmb2 --exclude-dir=ffmpeg . 2>/dev/null | head -n 40 || true
+            --exclude-dir=.git --exclude-dir=.github --exclude-dir='openssl-*' --exclude-dir=libsmb2 --exclude-dir=ffmpeg . 2>/dev/null | head -n 40 || true
 
           echo "=== Existing dav1d references in repo ==="
           grep -rnE "dav1d|DAV1D" build.sh src/jni/*.sh 2>/dev/null | head -n 40 || true
 
-          if [ -f src/jni/build-libsmb2.sh ]; then
-            echo "=== src/jni/build-libsmb2.sh ==="
-            nl -ba src/jni/build-libsmb2.sh | sed -n '1,120p'
-          fi
-
+          echo "=== build.sh lines referencing build-ffmpeg.sh or build-libdav1d.sh (before patch) ==="
+          grep -nE "build-ffmpeg\.sh|build-libdav1d\.sh" build.sh || true
           sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV92_FLAGS/g; s/linux-android2[12]\\b/linux-android23/g; s/android-2[12]\\b/android-23/g" {} +' build.sh
+          echo "=== build.sh lines referencing build-ffmpeg.sh or build-libdav1d.sh (after patch) ==="
+          grep -n -C 1 -E "build-ffmpeg\.sh|build-libdav1d\.sh" build.sh || true
 
       - name: build arm64 codec
-        run: ./build.sh --arm64
         shell: bash
+        run: |
+          mkdir -p "$RUNNER_TEMP/debug-logs"
+          {
+            echo "=== Build started: $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
+            env | sort | grep -E '^(NDK|ANDROID_NDK|DAV1D|PKG_CONFIG|TAR_OPTIONS|CFLAGS|CXXFLAGS|ASFLAGS|EXTRA_|LDFLAGS)' || true
+          } > "$RUNNER_TEMP/debug-logs/env.txt"
+          touch "$RUNNER_TEMP/build_start"
+          set +e
+          ./build.sh --arm64 2>&1 | tee "$RUNNER_TEMP/debug-logs/build.log"
+          BUILD_RC=${PIPESTATUS[0]}
+          set -e
+          echo "BUILD_RC=$BUILD_RC" | tee "$RUNNER_TEMP/debug-logs/build-exit-code.txt"
+          exit "$BUILD_RC"
         env:
+          TAR_OPTIONS: "--warning=no-unknown-keyword"
           LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version -L${{ env.DAV1D_PREFIX }}/lib"
           CFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math -I${{ env.DAV1D_PREFIX }}/include"
           CXXFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math -I${{ env.DAV1D_PREFIX }}/include"
@@ -219,49 +235,136 @@ jobs:
           EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
 
-      - name: audit dav1d linkage, config.h, ELF alignment, and ARMv9.2-A ops
+      - name: audit dav1d linkage, config.h, config.mak, ELF alignment, and ARMv9.2-A ops
         if: success()
         shell: bash
         run: |
+          mkdir -p "$RUNNER_TEMP/debug-logs"
           LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
-          CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" | head -n 1 || true)
-          if [ -n "$CONFIG_H" ]; then
-            echo "=== FFmpeg config.h ISA & libdav1d macros ==="
-            grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_LIBDAV1D )" "$CONFIG_H" || true
-          fi
-          for zip_file in output/*.zip; do
-            [[ "$zip_file" == *"aio"* ]] && continue
-            mkdir -p verify_work
-            unzip -q "$zip_file" -d verify_work/
-            for f in verify_work/libffmpeg.mx.so*; do
-              [ -e "$f" ] || continue
-              ls -lh "$f"
-              file "$f"
-              echo "=== dav1d symbols / version check ==="
-              "$LLVM_BIN/llvm-nm" "$f" 2>/dev/null | grep -i "dav1d" | head -n 10 || true
-              strings "$f" | grep -E "dav1d|1\.5\.5" | head -n 10 || true
-              echo "=== PT_LOAD Alignment (expect 0x4000) ==="
-              "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10
-              "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
-              echo "DotProd/I8MM ops:    $(grep -cE '[[:space:]](sdot|udot|smmla|ummla|usmmla)[[:space:]]' /tmp/disasm.txt || true)"
-              echo "SVE/SVE2 ops:        $(grep -cE '[[:space:],]z[0-9]+\.' /tmp/disasm.txt || true)"
-              echo "FP16FML/BitPerm ops: $(grep -cE '[[:space:]](fmlal|fmlsl|fmlal2|fmlsl2|bdep|bext|bgrp)[[:space:]]' /tmp/disasm.txt || true)"
-              echo "AES/SHA3/SM4 ops:    $(grep -cE '[[:space:]](aesd|aese|aesimc|aesmc|rax1|sm4e|sm4ekey)[[:space:]]' /tmp/disasm.txt || true)"
-              rm -f /tmp/disasm.txt
+          {
+            CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" | head -n 1 || true)
+            if [ -n "$CONFIG_H" ]; then
+              echo "=== FFmpeg config.h ISA & libdav1d macros ($CONFIG_H) ==="
+              grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_LIBDAV1D )" "$CONFIG_H" || true
+            fi
+            CONFIG_MAK=$(find . -name "config.mak" -ipath "*ffmpeg*" | head -n 1 || true)
+            if [ -n "$CONFIG_MAK" ]; then
+              echo "=== FFmpeg config.mak compiler flags ($CONFIG_MAK) ==="
+              grep -E "^(OPTFLAGS|CFLAGS|ASFLAGS|LDFLAGS)=" "$CONFIG_MAK" || true
+            fi
+            for zip_file in output/*.zip; do
+              [[ "$zip_file" == *"aio"* ]] && continue
+              mkdir -p verify_work
+              unzip -q "$zip_file" -d verify_work/
+              for f in verify_work/libffmpeg.mx.so*; do
+                [ -e "$f" ] || continue
+                ls -lh "$f"
+                file "$f"
+                echo "=== dav1d symbols / version check ==="
+                "$LLVM_BIN/llvm-nm" "$f" 2>/dev/null | grep -i "dav1d" | head -n 10 || true
+                strings "$f" | grep -E "dav1d|1\.5\.5" | head -n 10 || true
+                echo "=== PT_LOAD Alignment (expect 0x4000) ==="
+                "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10 || true
+                "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
+                echo "DotProd/I8MM ops:    $(grep -cE '[[:space:]](sdot|udot|smmla|ummla|usmmla)[[:space:]]' /tmp/disasm.txt || true)"
+                echo "SVE/SVE2 ops:        $(grep -cE '[[:space:],]z[0-9]+\.' /tmp/disasm.txt || true)"
+                echo "FP16FML/BitPerm ops: $(grep -cE '[[:space:]](fmlal|fmlsl|fmlal2|fmlsl2|bdep|bext|bgrp)[[:space:]]' /tmp/disasm.txt || true)"
+                echo "AES/SHA3/SM4 ops:    $(grep -cE '[[:space:]](aesd|aese|aesimc|aesmc|rax1|sm4e|sm4ekey)[[:space:]]' /tmp/disasm.txt || true)"
+                rm -f /tmp/disasm.txt
+              done
+              rm -rf verify_work
             done
-            rm -rf verify_work
-          done
+          } 2>&1 | tee "$RUNNER_TEMP/debug-logs/audit.txt"
+          {
+            echo "## Build Audit"
+            echo '````text'
+            tail -c 30000 "$RUNNER_TEMP/debug-logs/audit.txt" || true
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: dump config.log errors on failure
+      - name: collect failure diagnostics and summary
         if: failure()
         shell: bash
         run: |
-          find . -name "config.log" -print0 | while IFS= read -r -d '' log; do
-            echo "=== $log (error context) ==="
-            grep -n -C 8 -E "clang.*error:|ld(\.lld)?: error:|error:|cannot find|cannot open|No such file|unsupported|unrecognized" "$log" | tail -n 80 || true
-            echo "=== $log (tail) ==="
-            tail -n 30 "$log"
+          mkdir -p "$RUNNER_TEMP/debug-logs/scripts" "$RUNNER_TEMP/debug-logs/fresh-logs"
+          if [ -f "$RUNNER_TEMP/dav1d-build/meson-logs/meson-log.txt" ]; then
+            cp "$RUNNER_TEMP/dav1d-build/meson-logs/meson-log.txt" "$RUNNER_TEMP/debug-logs/dav1d-meson-log.txt" || true
+          fi
+          BUILD_RC="unknown"
+          if [ -f "$RUNNER_TEMP/debug-logs/build-exit-code.txt" ]; then
+            BUILD_RC=$(cut -d= -f2 "$RUNNER_TEMP/debug-logs/build-exit-code.txt")
+          fi
+          BUILD_LOG="$RUNNER_TEMP/debug-logs/build.log"
+          if [ -f "$BUILD_LOG" ]; then
+            echo "=== Matched errors in build.log (exit code: $BUILD_RC) ==="
+            {
+              grep -n -C 3 -E "ERROR:|error:|fatal error:|failed to|undefined reference|cannot find|cannot open|No such file|not found|unsupported|unrecognized" "$BUILD_LOG" | grep -v "LIBARCHIVE.xattr" | tail -n 120 || true
+            } | tee "$RUNNER_TEMP/debug-logs/build-errors.txt"
+            echo "=== Last 120 lines of build.log ==="
+            grep -v "LIBARCHIVE.xattr" "$BUILD_LOG" | tail -n 120 || true
+            {
+              echo "## Build Failed (exit code: ${BUILD_RC})"
+              echo ""
+              echo "Download full logs from the **debug-logs-arm64** artifact on this run."
+              echo ""
+              echo "### Matched error lines"
+              echo '````text'
+              tail -c 20000 "$RUNNER_TEMP/debug-logs/build-errors.txt" || true
+              echo '````'
+              echo ""
+              echo "### Last 100 lines of build.log"
+              echo '````text'
+              grep -v "LIBARCHIVE.xattr" "$BUILD_LOG" | tail -n 100 | tail -c 30000 || true
+              echo '````'
+            } >> "$GITHUB_STEP_SUMMARY"
+          fi
+          echo "=== build.sh lines 55-120 ==="
+          if [ -f build.sh ]; then
+            cp build.sh "$RUNNER_TEMP/debug-logs/scripts/build.sh" || true
+            nl -ba build.sh | sed -n '55,120p'
+          fi
+          echo "=== Unpacked dav1d / libsmb2 / ffmpeg scripts ==="
+          find . -maxdepth 4 \( -name "build-libdav1d.sh" -o -name "build-libsmb2.sh" -o -name "build-ffmpeg.sh" \) | sort | while IFS= read -r s; do
+            safe_name=$(echo "${s#./}" | tr '/' '_')
+            cp "$s" "$RUNNER_TEMP/debug-logs/scripts/${safe_name}" || true
+            case "$s" in
+              *build-ffmpeg.sh)
+                echo "--- $s (flag & dav1d lines) ---"
+                grep -nE "CFLAGS|EXTRA_CFLAGS|ASFLAGS|LDFLAGS|dav1d|DAV1D|march|OPTFLAGS|-O[0-3s]|enable-|disable-" "$s" | head -n 60 || true
+                ;;
+              *)
+                echo "--- $s ---"
+                nl -ba "$s" | sed -n '1,120p'
+                ;;
+            esac
           done
+          LIBDAV1D_C=$(find src -path "*/libavcodec/libdav1d.c" | head -n 1 || true)
+          if [ -n "$LIBDAV1D_C" ]; then
+            echo "=== $LIBDAV1D_C (API check) ==="
+            grep -nE "n_frame_threads|n_tile_threads|DAV1D_API_VERSION|dav1d_get_picture" "$LIBDAV1D_C" | head -n 30 || true
+          fi
+          if [ -f "$RUNNER_TEMP/build_start" ]; then
+            find . \( -name "config.log" -o -name "meson-log.txt" -o -name "config.mak" -o -name "config.h" \) -newer "$RUNNER_TEMP/build_start" -not -path "./.git/*" -print0 | while IFS= read -r -d '' log; do
+              cp --parents "$log" "$RUNNER_TEMP/debug-logs/fresh-logs/" || true
+              case "$log" in
+                *config.log|*meson-log.txt)
+                  echo "=== $log (error context) ==="
+                  grep -n -C 8 -E "clang.*error:|ld(\.lld)?: error:|error:|cannot find|cannot open|No such file|unsupported|unrecognized" "$log" | tail -n 80 || true
+                  echo "=== $log (tail) ==="
+                  tail -n 30 "$log"
+                  ;;
+              esac
+            done
+          fi
+
+      - name: save debug logs artifact
+        uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: debug-logs-arm64
+          path: ${{ runner.temp }}/debug-logs/
+          retention-days: 7
+          if-no-files-found: warn
 
       - name: save artifacts
         uses: actions/upload-artifact@v4
