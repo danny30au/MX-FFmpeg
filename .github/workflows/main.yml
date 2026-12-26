@@ -192,7 +192,7 @@ jobs:
           set -e
           [ -f "$SOXR_BUILD/CMakeCache.txt" ] && cp "$SOXR_BUILD/CMakeCache.txt" "$RUNNER_TEMP/debug-logs/soxr-CMakeCache.txt" || true
           [ -f "$SOXR_BUILD/CMakeFiles/CMakeError.log" ] && cp "$SOXR_BUILD/CMakeFiles/CMakeError.log" "$RUNNER_TEMP/debug-logs/soxr-CMakeError.log" || true
-          exit "$CMAKE_RC"
+          test "$CMAKE_RC" -eq 0 || exit "$CMAKE_RC"
           ninja -C "$SOXR_BUILD"
           ninja -C "$SOXR_BUILD" install
           ls -lh "$SOXR_PREFIX/lib/libsoxr.a"
@@ -261,8 +261,29 @@ jobs:
           )
 
           ffmpeg_hook = (
-              'find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/${ARMV92_FLAGS}/g" {} +\n'
-              'find . -name "build-ffmpeg.sh" -exec python3 -c "import pathlib, sys; p = pathlib.Path(sys.argv[1]); t = p.read_text(); p.write_text(t.replace(\\"./configure\\", \\"./configure --enable-libsoxr\\", 1) if \\"--enable-libsoxr\\" not in t and \\"./configure\\" in t else t)" {} \\;\n'
+              'find . -name "build-ffmpeg.sh" -exec python3 -c \'\n'
+              'import os, pathlib, re, sys\n'
+              'p = pathlib.Path(sys.argv[1])\n'
+              't = p.read_text(encoding="utf-8")\n'
+              'flags = os.environ["ARMV92_FLAGS"]\n'
+              't = re.sub(r"-march=armv8[0-9a-zA-Z.+_-]*", flags, t)\n'
+              't = re.sub(r"(?<!\\w)-O2(?!\\w)", "-O3", t)\n'
+              'if "--enable-libsoxr" not in t and "./configure" in t:\n'
+              '    t = t.replace("./configure", "./configure --enable-libsoxr", 1)\n'
+              'scrub = (\n'
+              '    "\\nif [ -f ffbuild/config.mak ]; then "\\n"\n'
+              '    "  python3 -c \x27import os, pathlib, re; "\n'
+              '    "p = pathlib.Path(\\"ffbuild/config.mak\\"); "\n'
+              '    "s = p.read_text(encoding=\\"utf-8\\"); "\n'
+              '    "s = re.sub(r\\"-march=armv8[0-9a-zA-Z.+_-]*\\", os.environ[\\"ARMV92_FLAGS\\"], s); "\n'
+              '    "s = re.sub(r\\"(?<!\\\\w)-O2(?!\\\\w)\\", \\"-O3\\", s); "\n'
+              '    "p.write_text(s, encoding=\\"utf-8\\")\x27; "\\n"\n'
+              '    "fi\\n"\n'
+              ')\n'
+              'if "ffbuild/config.mak" not in t and "make " in t:\n'
+              '    t = re.sub(r"(?m)^([ \\t]*make\\b)", scrub + r"\\1", t, count=1)\n'
+              'p.write_text(t, encoding="utf-8")\n'
+              '\' {} +\n'
           )
 
           def is_exec_line(s, name):
@@ -293,6 +314,19 @@ jobs:
         shell: bash
         run: |
           mkdir -p "$RUNNER_TEMP/debug-logs"
+          INC_FLAGS="-I${DAV1D_PREFIX}/include"
+          LIB_FLAGS="-L${DAV1D_PREFIX}/lib"
+          if [ -n "${SOXR_PREFIX:-}" ] && [ -d "${SOXR_PREFIX}/lib" ]; then
+            INC_FLAGS="${INC_FLAGS} -I${SOXR_PREFIX}/include"
+            LIB_FLAGS="${LIB_FLAGS} -L${SOXR_PREFIX}/lib"
+          fi
+          export CFLAGS="-O3 ${ARMV92_FLAGS} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS}"
+          export CXXFLAGS="${CFLAGS}"
+          export ASFLAGS="${ARMV92_FLAGS}"
+          export LDFLAGS="-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS}"
+          export EXTRA_CFLAGS="-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
+          export EXTRA_CXXFLAGS="${EXTRA_CFLAGS}"
+          export TAR_OPTIONS="--warning=no-unknown-keyword"
           {
             echo "=== Build started: $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
             env | sort | grep -E '^(NDK|ANDROID_NDK|DAV1D|SOXR|PKG_CONFIG|TAR_OPTIONS|CFLAGS|CXXFLAGS|ASFLAGS|EXTRA_|LDFLAGS)' || true
@@ -304,14 +338,6 @@ jobs:
           set -e
           echo "BUILD_RC=$BUILD_RC" | tee "$RUNNER_TEMP/debug-logs/build-exit-code.txt"
           exit "$BUILD_RC"
-        env:
-          TAR_OPTIONS: "--warning=no-unknown-keyword"
-          LDFLAGS: "-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version -L${{ env.DAV1D_PREFIX }}/lib -L${{ env.SOXR_PREFIX }}/lib"
-          CFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math -I${{ env.DAV1D_PREFIX }}/include -I${{ env.SOXR_PREFIX }}/include"
-          CXXFLAGS: "-O3 ${{ env.ARMV92_FLAGS }} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math -I${{ env.DAV1D_PREFIX }}/include -I${{ env.SOXR_PREFIX }}/include"
-          ASFLAGS: "${{ env.ARMV92_FLAGS }}"
-          EXTRA_CFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
-          EXTRA_CXXFLAGS: "-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
 
       - name: inspect bundled FFmpeg version inside src tarball
         if: always()
@@ -354,7 +380,7 @@ jobs:
           mkdir -p "$RUNNER_TEMP/debug-logs"
           LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           {
-            CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" | head -n 1 || true)
+            CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" -not -path "*compat*" | head -n 1 || true)
             if [ -n "$CONFIG_H" ]; then
               echo "=== FFmpeg config.h ISA, libdav1d & libsoxr macros ($CONFIG_H) ==="
               grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_(LIBDAV1D|LIBSOXR) )" "$CONFIG_H" || true
@@ -363,6 +389,8 @@ jobs:
             if [ -n "$CONFIG_MAK" ]; then
               echo "=== FFmpeg config.mak compiler flags ($CONFIG_MAK) ==="
               grep -E "^(OPTFLAGS|CFLAGS|ASFLAGS|LDFLAGS)=" "$CONFIG_MAK" || true
+              echo "=== Remaining armv8 / -O2 matches in config.mak ==="
+              grep -nE "armv8| -O2( |$)" "$CONFIG_MAK" || echo "none"
             fi
             for zip_file in output/*.zip; do
               [[ "$zip_file" == *"aio"* ]] && continue
