@@ -88,12 +88,25 @@ jobs:
           EOF
           chmod +x "$LLVM_BIN/clang"
           ln -s clang "$LLVM_BIN/clang++"
+          # Forward removed API 21/22 versioned compiler wrappers to API 23
+          for api in 21 22; do
+            for suffix in "" "++"; do
+              target="$LLVM_BIN/aarch64-linux-android23-clang${suffix}"
+              wrapper="$LLVM_BIN/aarch64-linux-android${api}-clang${suffix}"
+              if [ -x "$target" ] && [ ! -e "$wrapper" ]; then
+                printf '#!/usr/bin/env bash\nexec "%s" "$@"\n' "$target" > "$wrapper"
+                chmod +x "$wrapper"
+              fi
+            done
+          done
           "$LLVM_BIN/clang" --version | tee -a "$RUNNER_TEMP/debug-logs/ndk-info.txt"
-          echo "=== Smoke test: android21 clamped to 23 + CRT lookup ==="
+          echo "=== Smoke test: clang & versioned android21 -> android23 ==="
           "$LLVM_BIN/clang" -target aarch64-none-linux-android21 -print-file-name=crtbegin_dynamic.o
+          "$LLVM_BIN/aarch64-linux-android21-clang" --version | head -n 2
+          "$LLVM_BIN/aarch64-linux-android21-clang++" --version | head -n 2
           printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/ndk_test.c"
           "$LLVM_BIN/clang" -target aarch64-none-linux-android21 "$RUNNER_TEMP/ndk_test.c" -o "$RUNNER_TEMP/ndk_test"
-          "$LLVM_BIN/clang++" -target aarch64-none-linux-android21 -x c++ -c "$RUNNER_TEMP/ndk_test.c" -o "$RUNNER_TEMP/ndk_test.o"
+          "$LLVM_BIN/aarch64-linux-android21-clang++" -x c++ -c "$RUNNER_TEMP/ndk_test.c" -o "$RUNNER_TEMP/ndk_test.o"
           rm -f "$RUNNER_TEMP/ndk_test.c" "$RUNNER_TEMP/ndk_test" "$RUNNER_TEMP/ndk_test.o"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
@@ -149,67 +162,67 @@ jobs:
           cat "$DAV1D_PREFIX/lib/pkgconfig/dav1d.pc" | tee "$RUNNER_TEMP/debug-logs/dav1d.pc"
           ls -lh "$DAV1D_PREFIX/lib/libdav1d.a"
           [ -f "$DAV1D_BUILD/meson-logs/meson-log.txt" ] && cp "$DAV1D_BUILD/meson-logs/meson-log.txt" "$RUNNER_TEMP/debug-logs/dav1d-meson-log.txt" || true
+          echo "DAV1D_SRC=$DAV1D_SRC" >> "$GITHUB_ENV"
           echo "DAV1D_PREFIX=$DAV1D_PREFIX" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$DAV1D_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
-      - name: inspect and patch API 21/22 to 23 across build scripts
+      - name: patch build.sh hooks for dav1d 1.5.5 and Tensor G5 ARMv9.2-A
         shell: bash
         run: |
-          echo "=== Where android21/API 21 is referenced before patch ==="
-          grep -rnE "linux-android2[12]|androideabi2[12]|android-2[12]([^0-9]|$)|[A-Za-z0-9_]*(api|platform|sdk)[A-Za-z0-9_]*[[:space:]]*(:=|=|:-)[[:space:]]*[\"']?2[12]([^0-9]|$)" \
-            --exclude-dir=.git --exclude-dir=.github --exclude-dir='openssl-*' --exclude-dir=libsmb2 --exclude-dir=ffmpeg . 2>/dev/null | head -n 60 || true
-
           python3 - <<'PY'
-          import pathlib, re
+          import pathlib
 
-          root = pathlib.Path(".")
-          skip_dirs = {".git", ".github", "libsmb2", "ffmpeg", "output"}
-          allowed_suffixes = {".sh", ".mk", ".env", ".inc", ".cfg", ".conf", ""}
+          p = pathlib.Path("build.sh")
+          lines = p.read_text(encoding="utf-8").splitlines(keepends=True)
+          out = []
+          dav1d_patched = False
+          ffmpeg_patched = False
 
-          patterns = [
-              (re.compile(r"(linux-android)2[12](?=[^0-9]|$)"), r"\g<1>23"),
-              (re.compile(r"(androideabi)2[12](?=[^0-9]|$)"), r"\g<1>23"),
-              (re.compile(r"(android-)2[12](?=[^0-9]|$)"), r"\g<1>23"),
-              (re.compile(r"(\b[A-Za-z0-9_]*(?:api|platform|sdk)[A-Za-z0-9_]*\s*(?::=|=|:-)\s*[\"']?)2[12](?=[^0-9]|$)", re.I), r"\g<1>23"),
-          ]
+          dav1d_hook = (
+              'echo "=== [CI] Upgrading bundled dav1d -> ${DAV1D_VERSION} before build-libdav1d.sh ==="\n'
+              'if [ -f "build-libdav1d.sh" ]; then echo "--- build-libdav1d.sh ---"; nl -ba build-libdav1d.sh; fi\n'
+              'if [ -d "${RUNNER_TEMP}/dav1d-src" ] && [ -d "dav1d" ]; then\n'
+              '  rm -rf /tmp/dav1d_extra && mkdir -p /tmp/dav1d_extra\n'
+              '  find dav1d -maxdepth 3 -type f \\( -name "*.meson" -o -iname "*cross*" -o -name "android*.txt" \\) | while IFS= read -r f; do\n'
+              '    rel="${f#dav1d/}"\n'
+              '    if [ ! -e "${RUNNER_TEMP}/dav1d-src/${rel}" ]; then\n'
+              '      mkdir -p "/tmp/dav1d_extra/$(dirname "$rel")"\n'
+              '      cp -a "$f" "/tmp/dav1d_extra/$rel"\n'
+              '    fi\n'
+              '  done\n'
+              '  rm -rf dav1d\n'
+              '  cp -a "${RUNNER_TEMP}/dav1d-src" dav1d\n'
+              '  cp -a /tmp/dav1d_extra/. dav1d/\n'
+              '  rm -rf /tmp/dav1d_extra dav1d/builddir\n'
+              'fi\n'
+          )
 
-          for path in sorted(root.rglob("*")):
-              if not path.is_file():
-                  continue
-              if any(part in skip_dirs or part.startswith("openssl-") for part in path.parts):
-                  continue
-              is_top = len(path.parts) == 1
-              is_jni = len(path.parts) >= 2 and path.parts[0] == "src" and path.parts[1] == "jni" and len(path.parts) <= 5
-              if not (is_top or is_jni):
-                  continue
-              if path.suffix.lower() not in allowed_suffixes:
-                  continue
-              if path.stat().st_size > 200_000:
-                  continue
-              try:
-                  orig = path.read_text(encoding="utf-8", errors="strict")
-              except UnicodeDecodeError:
-                  continue
-              updated = orig
-              for rx, repl in patterns:
-                  updated = rx.sub(repl, updated)
-              if updated != orig:
-                  path.write_text(updated, encoding="utf-8")
-                  print(f"Patched API 21/22 -> 23 in {path}")
+          ffmpeg_hook = (
+              'find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/${ARMV92_FLAGS}/g" {} +\n'
+          )
+
+          def is_exec_line(s, name):
+              return (
+                  not s.startswith("#")
+                  and name in s
+                  and any(tok in s for tok in ("execute ", "./", "bash ", "sh "))
+              )
+
+          for line in lines:
+              stripped = line.lstrip()
+              if not dav1d_patched and is_exec_line(stripped, "build-libdav1d.sh"):
+                  out.append(dav1d_hook)
+                  dav1d_patched = True
+              if not ffmpeg_patched and is_exec_line(stripped, "build-ffmpeg.sh"):
+                  out.append(ffmpeg_hook)
+                  ffmpeg_patched = True
+              out.append(line)
+
+          p.write_text("".join(out), encoding="utf-8")
+          print(f"Patched build.sh hooks: dav1d={dav1d_patched}, ffmpeg={ffmpeg_patched}")
           PY
-
-          echo "=== Remaining API 21/22 mentions after patch ==="
-          grep -rnE "linux-android2[12]|androideabi2[12]|android-2[12]([^0-9]|$)" \
-            --exclude-dir=.git --exclude-dir=.github --exclude-dir='openssl-*' --exclude-dir=libsmb2 --exclude-dir=ffmpeg . 2>/dev/null | head -n 40 || true
-
-          echo "=== Existing dav1d references in repo ==="
-          grep -rnE "dav1d|DAV1D" build.sh src/jni/*.sh 2>/dev/null | head -n 40 || true
-
-          echo "=== build.sh lines referencing build-ffmpeg.sh or build-libdav1d.sh (before patch) ==="
-          grep -nE "build-ffmpeg\.sh|build-libdav1d\.sh" build.sh || true
-          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV92_FLAGS/g; s/linux-android2[12]\\b/linux-android23/g; s/android-2[12]\\b/android-23/g" {} +' build.sh
-          echo "=== build.sh lines referencing build-ffmpeg.sh or build-libdav1d.sh (after patch) ==="
-          grep -n -C 1 -E "build-ffmpeg\.sh|build-libdav1d\.sh" build.sh || true
+          echo "=== build.sh lines referencing build-libdav1d.sh or build-ffmpeg.sh ==="
+          grep -n -C 1 -E "build-libdav1d\.sh|build-ffmpeg\.sh" build.sh || true
 
       - name: build arm64 codec
         shell: bash
