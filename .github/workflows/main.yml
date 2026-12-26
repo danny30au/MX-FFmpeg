@@ -206,6 +206,28 @@ jobs:
       - name: patch build.sh hooks for dav1d 1.6.0, libsoxr 0.1.3, ffmpeg patches, and ARMv9.2-A
         shell: bash
         run: |
+          cat > "$RUNNER_TEMP/scrub_ffmpeg_script.py" <<'PY'
+          import os, pathlib, re, sys
+
+          p = pathlib.Path(sys.argv[1])
+          t = p.read_text(encoding="utf-8")
+          flags = os.environ["ARMV92_FLAGS"]
+          t = re.sub(r"-march=armv8[0-9a-zA-Z.+_-]*", flags, t)
+          t = re.sub(r"(?<!\w)-O2(?!\w)", "-O3", t)
+          if "--enable-libsoxr" not in t and "./configure" in t:
+              t = t.replace("./configure", "./configure --enable-libsoxr", 1)
+          scrub = (
+              '\nif [ -f ffbuild/config.mak ]; then '
+              'sed -i -E '
+              '-e "s|-march=armv8[0-9a-zA-Z.+_-]*|'"${flags//&/\\&}"'|g" '
+              '-e "s/(^|[[:space:]])-O2([[:space:]]|$)/\\1-O3\\2/g" '
+              'ffbuild/config.mak; fi\n'
+          )
+          if "ffbuild/config.mak" not in t and re.search(r"(?m)^[ \t]*make\b", t):
+              t = re.sub(r"(?m)^([ \t]*make\b)", scrub + r"\1", t, count=1)
+          p.write_text(t, encoding="utf-8")
+          PY
+
           python3 - <<'PY'
           import pathlib
 
@@ -261,29 +283,7 @@ jobs:
           )
 
           ffmpeg_hook = (
-              'find . -name "build-ffmpeg.sh" -exec python3 -c \'\n'
-              'import os, pathlib, re, sys\n'
-              'p = pathlib.Path(sys.argv[1])\n'
-              't = p.read_text(encoding="utf-8")\n'
-              'flags = os.environ["ARMV92_FLAGS"]\n'
-              't = re.sub(r"-march=armv8[0-9a-zA-Z.+_-]*", flags, t)\n'
-              't = re.sub(r"(?<!\\w)-O2(?!\\w)", "-O3", t)\n'
-              'if "--enable-libsoxr" not in t and "./configure" in t:\n'
-              '    t = t.replace("./configure", "./configure --enable-libsoxr", 1)\n'
-              'scrub = (\n'
-              '    "\\nif [ -f ffbuild/config.mak ]; then "\\n"\n'
-              '    "  python3 -c \x27import os, pathlib, re; "\n'
-              '    "p = pathlib.Path(\\"ffbuild/config.mak\\"); "\n'
-              '    "s = p.read_text(encoding=\\"utf-8\\"); "\n'
-              '    "s = re.sub(r\\"-march=armv8[0-9a-zA-Z.+_-]*\\", os.environ[\\"ARMV92_FLAGS\\"], s); "\n'
-              '    "s = re.sub(r\\"(?<!\\\\w)-O2(?!\\\\w)\\", \\"-O3\\", s); "\n'
-              '    "p.write_text(s, encoding=\\"utf-8\\")\x27; "\\n"\n'
-              '    "fi\\n"\n'
-              ')\n'
-              'if "ffbuild/config.mak" not in t and "make " in t:\n'
-              '    t = re.sub(r"(?m)^([ \\t]*make\\b)", scrub + r"\\1", t, count=1)\n'
-              'p.write_text(t, encoding="utf-8")\n'
-              '\' {} +\n'
+              'find . -name "build-ffmpeg.sh" -exec python3 "${RUNNER_TEMP}/scrub_ffmpeg_script.py" {} +\n'
           )
 
           def is_exec_line(s, name):
