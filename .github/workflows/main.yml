@@ -13,7 +13,7 @@ concurrency:
 env:
   NDK_VERSION: r31-beta1
   NDK_SHA1: 2447e89ff0cba8cfd78a8d9cc5030a8fb9c20c40
-  DAV1D_VERSION: "1.5.5"
+  DAV1D_VERSION: "1.6.0"
   ARMV92_FLAGS: "-march=armv9.2-a+crypto+sha3+sm4+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-aes+sve2-bitperm+sve2-sha3+sve2-sm4 -mtune=cortex-a725 -msve-vector-bits=128"
 
 jobs:
@@ -114,7 +114,7 @@ jobs:
           echo "NDK=$NDK_DIR" >> "$GITHUB_ENV"
           echo "$LLVM_BIN" >> "$GITHUB_PATH"
 
-      - name: build static dav1d 1.5.5 with Tensor G5 ARMv9.2-A flags
+      - name: build static dav1d 1.6.0 with Tensor G5 ARMv9.2-A flags
         shell: bash
         run: |
           DAV1D_SRC="$RUNNER_TEMP/dav1d-src"
@@ -165,7 +165,7 @@ jobs:
           echo "DAV1D_PREFIX=$DAV1D_PREFIX" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$DAV1D_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
-      - name: patch build.sh hooks for dav1d 1.5.5 and Tensor G5 ARMv9.2-A
+      - name: patch build.sh hooks for dav1d 1.6.0 and Tensor G5 ARMv9.2-A
         shell: bash
         run: |
           python3 - <<'PY'
@@ -304,7 +304,7 @@ jobs:
                 file "$f"
                 echo "=== dav1d symbols / version check ==="
                 "$LLVM_BIN/llvm-nm" "$f" 2>/dev/null | grep -i "dav1d" | head -n 10 || true
-                strings "$f" | grep -E "dav1d|1\.5\.5" | head -n 10 || true
+                strings "$f" | grep -E "dav1d|1\.6\.0" | head -n 10 || true
                 echo "=== PT_LOAD Alignment (expect 0x4000) ==="
                 "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10 || true
                 "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
