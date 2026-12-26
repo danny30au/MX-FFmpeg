@@ -216,15 +216,6 @@ jobs:
           t = re.sub(r"(?<!\w)-O2(?!\w)", "-O3", t)
           if "--enable-libsoxr" not in t and "./configure" in t:
               t = t.replace("./configure", "./configure --enable-libsoxr", 1)
-          scrub = (
-              '\nif [ -f ffbuild/config.mak ]; then '
-              'sed -i -E '
-              '-e "s|-march=armv8[0-9a-zA-Z.+_-]*|'"${flags//&/\\&}"'|g" '
-              '-e "s/(^|[[:space:]])-O2([[:space:]]|$)/\\1-O3\\2/g" '
-              'ffbuild/config.mak; fi\n'
-          )
-          if "ffbuild/config.mak" not in t and re.search(r"(?m)^[ \t]*make\b", t):
-              t = re.sub(r"(?m)^([ \t]*make\b)", scrub + r"\1", t, count=1)
           p.write_text(t, encoding="utf-8")
           PY
 
@@ -313,7 +304,27 @@ jobs:
       - name: build arm64 codec
         shell: bash
         run: |
-          mkdir -p "$RUNNER_TEMP/debug-logs"
+          mkdir -p "$RUNNER_TEMP/debug-logs" "$RUNNER_TEMP/bin"
+          cat > "$RUNNER_TEMP/bin/make" <<'MAKEEOF'
+          #!/usr/bin/env bash
+          CFG_MAK="src/jni/ffmpeg/ffbuild/config.mak"
+          if [ -f "$CFG_MAK" ] && [ -n "${ARMV92_FLAGS:-}" ]; then
+            python3 - "$CFG_MAK" "${ARMV92_FLAGS}" <<'PY'
+          import pathlib, re, sys
+          p = pathlib.Path(sys.argv[1])
+          flags = sys.argv[2]
+          s = p.read_text(encoding="utf-8")
+          s2 = re.sub(r"-march=armv8[0-9a-zA-Z.+_-]*", flags, s)
+          s2 = re.sub(r"(?m)^((?:CFLAGS|ASFLAGS)=.*?) -O2\b", r"\1 -O3", s2)
+          if s2 != s:
+              p.write_text(s2, encoding="utf-8")
+          PY
+          fi
+          exec /usr/bin/make "$@"
+          MAKEEOF
+          chmod +x "$RUNNER_TEMP/bin/make"
+          export PATH="$RUNNER_TEMP/bin:$PATH"
+
           INC_FLAGS="-I${DAV1D_PREFIX}/include"
           LIB_FLAGS="-L${DAV1D_PREFIX}/lib"
           if [ -n "${SOXR_PREFIX:-}" ] && [ -d "${SOXR_PREFIX}/lib" ]; then
@@ -385,6 +396,11 @@ jobs:
               echo "=== FFmpeg config.h ISA, libdav1d & libsoxr macros ($CONFIG_H) ==="
               grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_(LIBDAV1D|LIBSOXR) )" "$CONFIG_H" || true
             fi
+            CONFIG_LOG=$(find . -path "*ffmpeg*config.log" | head -n 1 || true)
+            if [ -n "$CONFIG_LOG" ]; then
+              echo "=== FFmpeg config.log soxr diagnostics ($CONFIG_LOG) ==="
+              grep -n -C 3 -i "soxr" "$CONFIG_LOG" | tail -n 30 || echo "none"
+            fi
             CONFIG_MAK=$(find . -name "config.mak" -ipath "*ffmpeg*" | head -n 1 || true)
             if [ -n "$CONFIG_MAK" ]; then
               echo "=== FFmpeg config.mak compiler flags ($CONFIG_MAK) ==="
@@ -392,8 +408,12 @@ jobs:
               echo "=== Remaining armv8 / -O2 matches in config.mak ==="
               grep -nE "armv8| -O2( |$)" "$CONFIG_MAK" || echo "none"
             fi
+            echo "=== dav1d static/shared archives present ==="
+            find . -name "*dav1d*.a" -o -name "*dav1d*.so*" 2>/dev/null | head -n 20 || true
             for zip_file in output/*.zip; do
               [[ "$zip_file" == *"aio"* ]] && continue
+              echo "=== Zip listing: $zip_file ==="
+              unzip -l "$zip_file"
               mkdir -p verify_work
               unzip -q "$zip_file" -d verify_work/
               for f in verify_work/libffmpeg.mx.so*; do
