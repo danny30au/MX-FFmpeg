@@ -31,18 +31,73 @@ jobs:
         run: |
           NDK_ZIP="android-ndk-${NDK_VERSION}-linux-x86_64.zip"
           NDK_DIR="$RUNNER_TEMP/android-ndk-${NDK_VERSION}"
+          LLVM_BIN="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          SYSROOT="$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/sysroot"
           curl -fsSL -o "$RUNNER_TEMP/$NDK_ZIP" "https://dl.google.com/android/repository/$NDK_ZIP"
           echo "${NDK_SHA1}  $RUNNER_TEMP/$NDK_ZIP" | sha1sum -c -
           unzip -q "$RUNNER_TEMP/$NDK_ZIP" -d "$RUNNER_TEMP"
           rm -f "$RUNNER_TEMP/$NDK_ZIP"
           cat "$NDK_DIR/source.properties"
-          "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin/clang" --version
+          echo "=== Available API levels in arm64 sysroot ==="
+          ls -1 "$SYSROOT/usr/lib/aarch64-linux-android" | grep -E '^[0-9]+$' | sort -n | tr '\n' ' '; echo
+          echo "=== Original clang / clang++ links ==="
+          ls -la "$LLVM_BIN/clang" "$LLVM_BIN/clang++"
+          REAL_CLANG="$(readlink -f "$LLVM_BIN/clang")"
+          test -x "$REAL_CLANG"
+          if [ "$REAL_CLANG" = "$LLVM_BIN/clang" ]; then
+            mv "$LLVM_BIN/clang" "$LLVM_BIN/clang.real"
+            REAL_CLANG="$LLVM_BIN/clang.real"
+          fi
+          rm -f "$LLVM_BIN/clang" "$LLVM_BIN/clang++"
+          cat > "$LLVM_BIN/clang" <<EOF
+          #!/usr/bin/env bash
+          prefix=()
+          args=()
+          has_sysroot=0
+          is_android=0
+          if [[ "\$(basename "\$0")" == *++* ]]; then
+            prefix+=(--driver-mode=g++)
+          fi
+          for a in "\$@"; do
+            case "\$a" in
+              --sysroot|--sysroot=*|-isysroot)
+                has_sysroot=1
+                ;;
+            esac
+            case "\$a" in
+              *linux-android*|*androideabi*)
+                is_android=1
+                a="\${a//linux-android21/linux-android23}"
+                a="\${a//linux-android22/linux-android23}"
+                a="\${a//androideabi21/androideabi23}"
+                a="\${a//androideabi22/androideabi23}"
+                ;;
+              -D__ANDROID_API__=21|-D__ANDROID_API__=22)
+                a="-D__ANDROID_API__=23"
+                ;;
+            esac
+            args+=("\$a")
+          done
+          if [ "\$is_android" -eq 1 ] && [ "\$has_sysroot" -eq 0 ]; then
+            prefix+=("--sysroot=$SYSROOT")
+          fi
+          exec "$REAL_CLANG" "\${prefix[@]}" "\${args[@]}"
+          EOF
+          chmod +x "$LLVM_BIN/clang"
+          ln -s clang "$LLVM_BIN/clang++"
+          "$LLVM_BIN/clang" --version
+          echo "=== Smoke test: android21 clamped to 23 + CRT lookup ==="
+          "$LLVM_BIN/clang" -target aarch64-none-linux-android21 -print-file-name=crtbegin_dynamic.o
+          printf 'int main(void) { return 0; }\n' > "$RUNNER_TEMP/ndk_test.c"
+          "$LLVM_BIN/clang" -target aarch64-none-linux-android21 "$RUNNER_TEMP/ndk_test.c" -o "$RUNNER_TEMP/ndk_test"
+          "$LLVM_BIN/clang++" -target aarch64-none-linux-android21 -x c++ -c "$RUNNER_TEMP/ndk_test.c" -o "$RUNNER_TEMP/ndk_test.o"
+          rm -f "$RUNNER_TEMP/ndk_test.c" "$RUNNER_TEMP/ndk_test" "$RUNNER_TEMP/ndk_test.o"
           echo "ANDROID_NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK_ROOT=$NDK_DIR" >> "$GITHUB_ENV"
           echo "ANDROID_NDK=$NDK_DIR" >> "$GITHUB_ENV"
           echo "NDK_HOME=$NDK_DIR" >> "$GITHUB_ENV"
           echo "NDK=$NDK_DIR" >> "$GITHUB_ENV"
-          echo "$NDK_DIR/toolchains/llvm/prebuilt/linux-x86_64/bin" >> "$GITHUB_PATH"
+          echo "$LLVM_BIN" >> "$GITHUB_PATH"
 
       - name: build static dav1d 1.5.5 with Tensor G5 ARMv9.2-A flags
         shell: bash
@@ -93,43 +148,65 @@ jobs:
           echo "DAV1D_PREFIX=$DAV1D_PREFIX" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$DAV1D_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
-      - name: patch API 21/22 to 23 across build scripts and inspect dav1d
+      - name: inspect and patch API 21/22 to 23 across build scripts
         shell: bash
         run: |
+          echo "=== Where android21/API 21 is referenced before patch ==="
+          grep -rnE "linux-android2[12]|androideabi2[12]|android-2[12]([^0-9]|$)|[A-Za-z0-9_]*(api|platform|sdk)[A-Za-z0-9_]*[[:space:]]*(:=|=|:-)[[:space:]]*[\"']?2[12]([^0-9]|$)" \
+            --exclude-dir=.git --exclude-dir='openssl-*' --exclude-dir=libsmb2 --exclude-dir=ffmpeg . 2>/dev/null | head -n 60 || true
+
           python3 - <<'PY'
           import pathlib, re
 
-          targets = [pathlib.Path("build.sh")]
-          jni = pathlib.Path("src/jni")
-          if jni.is_dir():
-              targets += [
-                  p for p in jni.rglob("*")
-                  if p.is_file() and p.suffix in {".sh", ".mk"} and len(p.relative_to(jni).parts) <= 2
-              ]
+          root = pathlib.Path(".")
+          skip_dirs = {".git", "libsmb2", "ffmpeg", "output"}
+          allowed_suffixes = {".sh", ".mk", ".env", ".inc", ".cfg", ".conf", ""}
 
           patterns = [
-              (re.compile(r'(linux-android)2[12](?=[^0-9]|$)'), r'\g<1>23'),
-              (re.compile(r'(androideabi)2[12](?=[^0-9]|$)'), r'\g<1>23'),
-              (re.compile(r'(android-)2[12](?=[^0-9]|$)'), r'\g<1>23'),
-              (re.compile(r'\b((?:(?:min|android|arm64|target)_)?api(?:_level)?\s*=\s*["\']?)2[12]\b', re.I), r'\g<1>23'),
+              (re.compile(r"(linux-android)2[12](?=[^0-9]|$)"), r"\g<1>23"),
+              (re.compile(r"(androideabi)2[12](?=[^0-9]|$)"), r"\g<1>23"),
+              (re.compile(r"(android-)2[12](?=[^0-9]|$)"), r"\g<1>23"),
+              (re.compile(r"(\b[A-Za-z0-9_]*(?:api|platform|sdk)[A-Za-z0-9_]*\s*(?::=|=|:-)\s*[\"']?)2[12](?=[^0-9]|$)", re.I), r"\g<1>23"),
           ]
 
-          for path in targets:
+          for path in sorted(root.rglob("*")):
               if not path.is_file():
                   continue
-              orig = path.read_text(errors="surrogateescape")
+              if any(part in skip_dirs or part.startswith("openssl-") for part in path.parts):
+                  continue
+              is_top = len(path.parts) == 1
+              is_jni = len(path.parts) >= 2 and path.parts[0] == "src" and path.parts[1] == "jni" and len(path.parts) <= 5
+              if not (is_top or is_jni):
+                  continue
+              if path.suffix.lower() not in allowed_suffixes:
+                  continue
+              if path.stat().st_size > 200_000:
+                  continue
+              try:
+                  orig = path.read_text(encoding="utf-8", errors="strict")
+              except UnicodeDecodeError:
+                  continue
               updated = orig
               for rx, repl in patterns:
                   updated = rx.sub(repl, updated)
               if updated != orig:
-                  path.write_text(updated, errors="surrogateescape")
+                  path.write_text(updated, encoding="utf-8")
                   print(f"Patched API 21/22 -> 23 in {path}")
           PY
-          echo "=== Remaining API 21/22 mentions (if any) ==="
-          grep -rnE "linux-android2[12]|androideabi2[12]|android-2[12]([^0-9]|$)" build.sh src/jni/*.sh 2>/dev/null || true
+
+          echo "=== Remaining API 21/22 mentions after patch ==="
+          grep -rnE "linux-android2[12]|androideabi2[12]|android-2[12]([^0-9]|$)" \
+            --exclude-dir=.git --exclude-dir='openssl-*' --exclude-dir=libsmb2 --exclude-dir=ffmpeg . 2>/dev/null | head -n 40 || true
+
           echo "=== Existing dav1d references in repo ==="
           grep -rnE "dav1d|DAV1D" build.sh src/jni/*.sh 2>/dev/null | head -n 40 || true
-          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV92_FLAGS/g; s/(linux-android)2[12]([^0-9]|$)/\123\2/g; s/(android-)2[12]([^0-9]|$)/\123\2/g" {} +' build.sh
+
+          if [ -f src/jni/build-libsmb2.sh ]; then
+            echo "=== src/jni/build-libsmb2.sh ==="
+            nl -ba src/jni/build-libsmb2.sh | sed -n '1,120p'
+          fi
+
+          sed -i '/build-ffmpeg.sh/i find . -name "build-ffmpeg.sh" -exec sed -i -E "s/-march=armv8[0-9a-zA-Z.+_-]*/$ARMV92_FLAGS/g; s/linux-android2[12]\\b/linux-android23/g; s/android-2[12]\\b/android-23/g" {} +' build.sh
 
       - name: build arm64 codec
         run: ./build.sh --arm64
@@ -181,7 +258,7 @@ jobs:
         run: |
           find . -name "config.log" -print0 | while IFS= read -r -d '' log; do
             echo "=== $log (error context) ==="
-            grep -n -C 5 -E "clang.*error:|ld(\.lld)?: error:|error:|cannot find|No such file|unsupported|unrecognized" "$log" | tail -n 80 || true
+            grep -n -C 8 -E "clang.*error:|ld(\.lld)?: error:|error:|cannot find|cannot open|No such file|unsupported|unrecognized" "$log" | tail -n 80 || true
             echo "=== $log (tail) ==="
             tail -n 30 "$log"
           done
