@@ -14,7 +14,6 @@ env:
   NDK_VERSION: r31-beta1
   NDK_SHA1: 2447e89ff0cba8cfd78a8d9cc5030a8fb9c20c40
   DAV1D_VERSION: "1.6.0"
-  SOXR_VERSION: "0.1.3"
   ARMV92_FLAGS: "-march=armv9.2-a+crypto+sha3+sm4+fp16+fp16fml+bf16+dotprod+i8mm+sve2+sve2-aes+sve2-bitperm+sve2-sha3+sve2-sm4 -mtune=cortex-a725 -msve-vector-bits=128"
 
 jobs:
@@ -25,7 +24,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: install build tools
-        run: sudo apt update && sudo apt install -y nasm meson ninja-build cmake pkg-config patch unzip file curl git
+        run: sudo apt update && sudo apt install -y nasm meson ninja-build pkg-config patch unzip file curl git
 
       - name: download and set up NDK r31 Beta 1
         shell: bash
@@ -166,44 +165,7 @@ jobs:
           echo "DAV1D_PREFIX=$DAV1D_PREFIX" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$DAV1D_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
-      - name: build static libsoxr 0.1.3 for arm64
-        shell: bash
-        run: |
-          SOXR_SRC="$RUNNER_TEMP/soxr-src"
-          SOXR_BUILD="$RUNNER_TEMP/soxr-build"
-          SOXR_PREFIX="$RUNNER_TEMP/soxr-install"
-          curl -fsSL "https://downloads.sourceforge.net/project/soxr/soxr-${SOXR_VERSION}-Source.tar.xz" -o "$RUNNER_TEMP/soxr.tar.xz"
-          mkdir -p "$SOXR_SRC"
-          tar --strip-components=1 -C "$SOXR_SRC" -xf "$RUNNER_TEMP/soxr.tar.xz"
-          set +e
-          cmake -S "$SOXR_SRC" -B "$SOXR_BUILD" -G Ninja \
-            -DCMAKE_TOOLCHAIN_FILE="$ANDROID_NDK_HOME/build/cmake/android.toolchain.cmake" \
-            -DANDROID_ABI=arm64-v8a \
-            -DANDROID_PLATFORM=android-23 \
-            -DCMAKE_POLICY_VERSION_MINIMUM=3.5 \
-            -DCMAKE_INSTALL_PREFIX="$SOXR_PREFIX" \
-            -DBUILD_SHARED_LIBS=OFF \
-            -DBUILD_TESTS=OFF \
-            -DBUILD_EXAMPLES=OFF \
-            -DWITH_OPENMP=OFF \
-            -DWITH_LSR_BINDINGS=OFF \
-            -DCMAKE_C_FLAGS="-O3 ${ARMV92_FLAGS} -fPIC"
-          CMAKE_RC=$?
-          set -e
-          [ -f "$SOXR_BUILD/CMakeCache.txt" ] && cp "$SOXR_BUILD/CMakeCache.txt" "$RUNNER_TEMP/debug-logs/soxr-CMakeCache.txt" || true
-          [ -f "$SOXR_BUILD/CMakeFiles/CMakeError.log" ] && cp "$SOXR_BUILD/CMakeFiles/CMakeError.log" "$RUNNER_TEMP/debug-logs/soxr-CMakeError.log" || true
-          test "$CMAKE_RC" -eq 0 || exit "$CMAKE_RC"
-          ninja -C "$SOXR_BUILD"
-          ninja -C "$SOXR_BUILD" install
-          ls -lh "$SOXR_PREFIX/lib/libsoxr.a"
-          if [ -f "$SOXR_PREFIX/lib/pkgconfig/soxr.pc" ]; then
-            echo "=== Installed soxr.pc ==="
-            cat "$SOXR_PREFIX/lib/pkgconfig/soxr.pc" | tee "$RUNNER_TEMP/debug-logs/soxr.pc"
-            echo "PKG_CONFIG_PATH=$SOXR_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
-          fi
-          echo "SOXR_PREFIX=$SOXR_PREFIX" >> "$GITHUB_ENV"
-
-      - name: patch build.sh hooks for dav1d 1.6.0, libsoxr 0.1.3, ffmpeg patches, and ARMv9.2-A
+      - name: patch build.sh hooks for dav1d 1.6.0, ffmpeg patches, and ARMv9.2-A
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/scrub_ffmpeg_script.py" <<'PY'
@@ -214,8 +176,6 @@ jobs:
           flags = os.environ["ARMV92_FLAGS"]
           t = re.sub(r"-march=armv8[0-9a-zA-Z.+_-]*", flags, t)
           t = re.sub(r"(?<!\w)-O2(?!\w)", "-O3", t)
-          if "--enable-libsoxr" not in t and "./configure" in t:
-              t = t.replace("./configure", "./configure --enable-libsoxr", 1)
           p.write_text(t, encoding="utf-8")
           PY
 
@@ -312,6 +272,7 @@ jobs:
           import os, pathlib, re, sys
 
           flags = sys.argv[1]
+          sentinel = "# MX_ARMV92_SCRUBBED\n"
           roots = []
           for cand in (os.getcwd(), os.environ.get("GITHUB_WORKSPACE", "")):
               if cand and cand not in roots:
@@ -332,20 +293,21 @@ jobs:
                       continue
                   seen.add(real_cfg)
                   src = cfg.read_text(encoding="utf-8")
-                  upd = src
-                  while True:
-                      nxt = re.sub(
-                          r"(?m)^((?:CFLAGS|ASFLAGS|LDFLAGS)=.*?)(?:\s+-march=\S+|\s+-O2)(?=(?:\s|$))",
-                          r"\1",
-                          upd,
-                      )
-                      if nxt == upd:
-                          break
-                      upd = nxt
-                  upd = re.sub(r"(?m)^((?:CFLAGS|ASFLAGS)=)", rf"\1 -O3 {flags}", upd)
-                  upd = re.sub(r"(?m)^(LDFLAGS=)", r"\1 -Wl,-O3", upd)
-                  if upd != src:
-                      cfg.write_text(upd, encoding="utf-8")
+                  if src.startswith(sentinel):
+                      continue
+                  def scrub_val(line: str) -> str:
+                      key, eq, val = line.partition("=")
+                      if not eq or key not in ("CFLAGS", "ASFLAGS", "LDFLAGS"):
+                          return line
+                      tokens = [
+                          t for t in val.split()
+                          if not t.startswith("-march=armv8") and t != "-O2"
+                      ]
+                      return f"{key}={eq_fill}" if False else f"{key}={eq}{' '.join(tokens)}"
+                  upd = "\n".join(scrub_val(l) for l in src.splitlines())
+                  if src.endswith("\n"):
+                      upd += "\n"
+                  cfg.write_text(sentinel + upd, encoding="utf-8")
           PY
           fi
           exec /usr/bin/make "$@"
@@ -355,10 +317,6 @@ jobs:
 
           INC_FLAGS="-I${DAV1D_PREFIX}/include"
           LIB_FLAGS="-L${DAV1D_PREFIX}/lib"
-          if [ -n "${SOXR_PREFIX:-}" ] && [ -d "${SOXR_PREFIX}/lib" ]; then
-            INC_FLAGS="${INC_FLAGS} -I${SOXR_PREFIX}/include"
-            LIB_FLAGS="${LIB_FLAGS} -L${SOXR_PREFIX}/lib"
-          fi
           export CFLAGS="-O3 ${ARMV92_FLAGS} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS}"
           export CXXFLAGS="${CFLAGS}"
           export ASFLAGS="${ARMV92_FLAGS}"
@@ -368,7 +326,7 @@ jobs:
           export TAR_OPTIONS="--warning=no-unknown-keyword"
           {
             echo "=== Build started: $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-            env | sort | grep -E '^(NDK|ANDROID_NDK|DAV1D|SOXR|PKG_CONFIG|TAR_OPTIONS|CFLAGS|CXXFLAGS|ASFLAGS|EXTRA_|LDFLAGS)' || true
+            env | sort | grep -E '^(NDK|ANDROID_NDK|DAV1D|PKG_CONFIG|TAR_OPTIONS|CFLAGS|CXXFLAGS|ASFLAGS|EXTRA_|LDFLAGS)' || true
           } > "$RUNNER_TEMP/debug-logs/env.txt"
           touch "$RUNNER_TEMP/build_start"
           set +e
@@ -412,7 +370,7 @@ jobs:
             echo '````'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: audit dav1d and libsoxr linkage, config.h, config.mak, ELF alignment, and ARMv9.2-A ops
+      - name: audit dav1d linkage, config.h, config.mak, ELF alignment, and ARMv9.2-A ops
         if: success()
         shell: bash
         run: |
@@ -421,13 +379,8 @@ jobs:
           {
             CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" -not -path "*compat*" | head -n 1 || true)
             if [ -n "$CONFIG_H" ]; then
-              echo "=== FFmpeg config.h ISA, libdav1d & libsoxr macros ($CONFIG_H) ==="
-              grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_(LIBDAV1D|LIBSOXR) )" "$CONFIG_H" || true
-            fi
-            CONFIG_LOG=$(find . -path "*ffmpeg*config.log" | head -n 1 || true)
-            if [ -n "$CONFIG_LOG" ]; then
-              echo "=== FFmpeg config.log soxr diagnostics ($CONFIG_LOG) ==="
-              grep -n -C 3 -i "soxr" "$CONFIG_LOG" | tail -n 30 || echo "none"
+              echo "=== FFmpeg config.h ISA & libdav1d macros ($CONFIG_H) ==="
+              grep -E "(HAVE_(NEON|DOTPROD|I8MM|SVE|SVE2)(_EXTERNAL|_INLINE)? |CONFIG_LIBDAV1D )" "$CONFIG_H" || true
             fi
             CONFIG_MAK=$(find . -name "config.mak" -ipath "*ffmpeg*" | head -n 1 || true)
             if [ -n "$CONFIG_MAK" ]; then
@@ -436,8 +389,9 @@ jobs:
               echo "=== Remaining armv8 / -O2 matches in config.mak ==="
               grep -nE "armv8| -O2( |$)" "$CONFIG_MAK" || echo "none"
             fi
-            echo "=== dav1d static/shared archives present ==="
+            echo "=== dav1d archives & build.log link hits ==="
             find . -name "*dav1d*.a" -o -name "*dav1d*.so*" 2>/dev/null | head -n 20 || true
+            grep -nE "libdav1d\.a|dav1d-install" "$RUNNER_TEMP/debug-logs/build.log" | tail -n 20 || true
             for zip_file in output/*.zip; do
               [[ "$zip_file" == *"aio"* ]] && continue
               echo "=== Zip listing: $zip_file ==="
@@ -448,9 +402,9 @@ jobs:
                 [ -e "$f" ] || continue
                 ls -lh "$f"
                 file "$f"
-                echo "=== dav1d / soxr symbols & version check ==="
-                "$LLVM_BIN/llvm-nm" "$f" 2>/dev/null | grep -iE "dav1d|soxr" | head -n 15 || true
-                strings "$f" | grep -E "dav1d|1\.6\.0|soxr|0\.1\.3" | head -n 15 || true
+                echo "=== Dynamic NEEDED & dav1d symbols ==="
+                "$LLVM_BIN/llvm-readelf" -d "$f" | grep -E "NEEDED|SONAME" || true
+                "$LLVM_BIN/llvm-nm" "$f" 2>/dev/null | grep -i "dav1d" | head -n 15 || true
                 echo "=== PT_LOAD Alignment (expect 0x4000) ==="
                 "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10 || true
                 "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
@@ -517,8 +471,8 @@ jobs:
             cp "$s" "$RUNNER_TEMP/debug-logs/scripts/${safe_name}" || true
             case "$s" in
               *build-ffmpeg.sh)
-                echo "--- $s (flag & dav1d/soxr lines) ---"
-                grep -nE "CFLAGS|EXTRA_CFLAGS|ASFLAGS|LDFLAGS|dav1d|DAV1D|soxr|SOXR|march|OPTFLAGS|-O[0-3s]|enable-|disable-" "$s" | head -n 60 || true
+                echo "--- $s (flag & dav1d lines) ---"
+                grep -nE "CFLAGS|EXTRA_CFLAGS|ASFLAGS|LDFLAGS|dav1d|DAV1D|march|OPTFLAGS|-O[0-3s]|enable-|disable-" "$s" | head -n 60 || true
                 ;;
               *)
                 echo "--- $s ---"
