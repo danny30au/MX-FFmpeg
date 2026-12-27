@@ -263,7 +263,7 @@ jobs:
           echo "DAV1D_PREFIX=$DAV1D_PREFIX" >> "$GITHUB_ENV"
           echo "PKG_CONFIG_PATH=$DAV1D_PREFIX/lib/pkgconfig${PKG_CONFIG_PATH:+:$PKG_CONFIG_PATH}" >> "$GITHUB_ENV"
 
-      - name: fetch upstream FFmpeg AArch64 HEVC NEON/I8MM assembly
+      - name: fetch upstream FFmpeg AArch64 HEVC/H264 NEON/I8MM assembly
         shell: bash
         run: |
           FFMPEG_UPSTREAM="$RUNNER_TEMP/ffmpeg-upstream"
@@ -272,11 +272,11 @@ jobs:
           git -C "$FFMPEG_UPSTREAM" sparse-checkout set libavcodec/aarch64 libavutil/aarch64
           {
             echo "=== Upstream FFmpeg tag: ${FFMPEG_UPSTREAM_TAG} ==="
-            ls -la "$FFMPEG_UPSTREAM/libavcodec/aarch64/"*hevc* "$FFMPEG_UPSTREAM/libavcodec/aarch64/neon.S" "$FFMPEG_UPSTREAM/libavutil/aarch64/asm.S" 2>&1 || true
+            ls -la "$FFMPEG_UPSTREAM/libavcodec/aarch64/"*hevc* "$FFMPEG_UPSTREAM/libavcodec/aarch64/"*h264qpel* "$FFMPEG_UPSTREAM/libavcodec/aarch64/neon.S" "$FFMPEG_UPSTREAM/libavutil/aarch64/asm.S" 2>&1 || true
           } | tee "$RUNNER_TEMP/debug-logs/hevc-backport.txt"
           echo "FFMPEG_UPSTREAM=$FFMPEG_UPSTREAM" >> "$GITHUB_ENV"
 
-      - name: patch build.sh hooks for dav1d 1.6.0, HEVC AArch64 backport, CABAC inline, whole-archive linkage, ffmpeg patches, and ARMv9.2-A
+      - name: patch build.sh hooks for dav1d 1.6.0, HEVC AArch64 backport, H.264 qpel backport, CABAC inline, whole-archive linkage, ffmpeg patches, and ARMv9.2-A
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/scrub_ffmpeg_script.py" <<'PY'
@@ -344,8 +344,6 @@ jobs:
 
           log_lines = [f"=== Applying HEVC AArch64 NEON/I8MM backport into {ff_dir} ==="]
 
-          # 1. Copy upstream asm.S to an isolated hevc_asm.S so 4.2's libswscale/aarch64/hscale.S
-          #    (which still uses x18/w18) is unaffected by upstream's do_not_use_x18 guard
           src_asm = upstream / "libavutil/aarch64/asm.S"
           dst_asm = ff_dir / "libavutil/aarch64/hevc_asm.S"
           asm_text = src_asm.read_text(encoding="utf-8")
@@ -357,8 +355,6 @@ jobs:
           dst_asm.write_text(asm_text, encoding="utf-8")
           log_lines.append(f"Copied upstream asm.S -> {dst_asm} (isolated from 4.2 libswscale)")
 
-          # 2. Copy upstream neon.S to an isolated hevc_neon.S (pointing at hevc_asm.S) so 4.2's
-          #    vp9lpf_16bpp_neon.S does not collide on duplicate macros (e.g., transpose_4x8H)
           src_neon = upstream / "libavcodec/aarch64/neon.S"
           has_hevc_neon = False
           if src_neon.is_file():
@@ -368,7 +364,6 @@ jobs:
               has_hevc_neon = True
               log_lines.append("Copied upstream neon.S -> libavcodec/aarch64/hevc_neon.S (isolated from 4.2 VP9)")
 
-          # 3. Copy all hevcdsp* files from upstream libavcodec/aarch64/
           copied_files = []
           for f in sorted((upstream / "libavcodec/aarch64").glob("hevcdsp*")):
               if f.is_file():
@@ -387,7 +382,6 @@ jobs:
               sys.exit(1)
           log_lines.append("Copied hevcdsp files: " + ", ".join(copied_files))
 
-          # 4. Adapt hevcdsp_init_aarch64.c for FFmpeg 4.2 headers & Clang 23 strict pointer checks
           init_c = ff_dir / "libavcodec/aarch64/hevcdsp_init_aarch64.c"
           init_text = init_c.read_text(encoding="utf-8")
 
@@ -404,12 +398,10 @@ jobs:
           else:
               init_text = compat_macros + init_text
 
-          # Remove const qualifiers on pointer parameters to match FFmpeg 4.2 HEVCDSPContext callbacks
           init_text = re.sub(r"\bconst\s+((?:u?int(?:8|16|32|64)_t|int|void)\s*\*)", r"\1", init_text)
           init_c.write_text(init_text, encoding="utf-8")
           log_lines.append("Patched hevcdsp_init_aarch64.c (I8MM/DotProd macros + 4.2 non-const pointer signatures)")
 
-          # 5. Add declaration to libavcodec/hevcdsp.h
           hevcdsp_h = ff_dir / "libavcodec/hevcdsp.h"
           h_text = hevcdsp_h.read_text(encoding="utf-8")
           if "ff_hevc_dsp_init_aarch64" not in h_text:
@@ -426,7 +418,6 @@ jobs:
               hevcdsp_h.write_text(h_text_new, encoding="utf-8")
               log_lines.append("Added ff_hevc_dsp_init_aarch64() prototype to libavcodec/hevcdsp.h")
 
-          # 6. Add dispatch call to libavcodec/hevcdsp.c
           hevcdsp_c = ff_dir / "libavcodec/hevcdsp.c"
           c_text = hevcdsp_c.read_text(encoding="utf-8")
           if "ff_hevc_dsp_init_aarch64" not in c_text:
@@ -443,7 +434,6 @@ jobs:
               hevcdsp_c.write_text(c_text, encoding="utf-8")
               log_lines.append(f"Wired ARCH_AARCH64 dispatch in libavcodec/hevcdsp.c (ctx={ctx_var})")
 
-          # 7. Parse upstream libavcodec/aarch64/Makefile for hevcdsp*.o targets and register in 4.2 Makefile
           up_mk_raw = (upstream / "libavcodec/aarch64/Makefile").read_text(encoding="utf-8")
           up_mk_joined = re.sub(r"\\\r?\n", " ", up_mk_raw)
           hevc_objs = []
@@ -470,7 +460,6 @@ jobs:
               dst_mk.write_text(mk_text + addition, encoding="utf-8")
               log_lines.append("Registered Makefile objects: " + ", ".join(hevc_objs))
 
-          # Log AV_INPUT_BUFFER_PADDING_SIZE sanity check
           avcodec_h = ff_dir / "libavcodec/avcodec.h"
           if avcodec_h.is_file():
               for line in avcodec_h.read_text(encoding="utf-8", errors="ignore").splitlines():
@@ -483,6 +472,48 @@ jobs:
               fh.write("\n".join(log_lines) + "\n")
           for l in log_lines:
               print(l)
+          marker.touch()
+          PY
+
+          cat > "$RUNNER_TEMP/backport_h264_qpel_aarch64.py" <<'PY'
+          import os, pathlib, re, shutil, sys
+
+          marker = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / ".h264_qpel_aarch64_backported"
+          if marker.exists():
+              print("=== [CI] H.264 AArch64 qpel backport already applied ===")
+              sys.exit(0)
+
+          upstream = pathlib.Path(os.environ["FFMPEG_UPSTREAM"])
+          ff_dir = next(
+              (p for p in (pathlib.Path("ffmpeg"), pathlib.Path("src/jni/ffmpeg"))
+               if (p / "libavcodec/aarch64/h264qpel_init_aarch64.c").is_file()),
+              None,
+          )
+          if not ff_dir:
+              print("ERROR: FFmpeg aarch64 h264qpel source dir not found", file=sys.stderr)
+              sys.exit(1)
+
+          has_hevc_asm = (ff_dir / "libavutil/aarch64/hevc_asm.S").is_file()
+          has_hevc_neon = (ff_dir / "libavcodec/aarch64/hevc_neon.S").is_file()
+
+          for name in ("h264qpel_init_aarch64.c", "h264qpel_neon.S"):
+              src = upstream / "libavcodec/aarch64" / name
+              dst = ff_dir / "libavcodec/aarch64" / name
+              if not src.is_file():
+                  print(f"ERROR: Missing upstream {src}", file=sys.stderr)
+                  sys.exit(1)
+              shutil.copy2(dst, dst.with_suffix(dst.suffix + ".orig"))
+              text = src.read_text(encoding="utf-8")
+              if name.endswith(".S"):
+                  if has_hevc_asm:
+                      text = re.sub(r'(#\s*include\s+"(?:[^"]*/)?)(asm\.S")', r'\1hevc_\2', text)
+                  if has_hevc_neon:
+                      text = re.sub(r'(#\s*include\s+"(?:[^"]*/)?)(neon\.S")', r'\1hevc_\2', text)
+              else:
+                  text = re.sub(r"\bconst\s+((?:u?int(?:8|16|32|64)_t|int|void)\s*\*)", r"\1", text)
+              dst.write_text(text, encoding="utf-8")
+              print(f"=== [CI] Backported {name} from {upstream.name} ===")
+
           marker.touch()
           PY
 
@@ -627,6 +658,7 @@ jobs:
 
           ffmpeg_hook = (
               'python3 "${RUNNER_TEMP}/backport_hevc_aarch64.py"\n'
+              'python3 "${RUNNER_TEMP}/backport_h264_qpel_aarch64.py"\n'
               'python3 "${RUNNER_TEMP}/patch_cabac_inline.py"\n'
               'find . -name "build-ffmpeg.sh" -exec python3 "${RUNNER_TEMP}/scrub_ffmpeg_script.py" {} +\n'
               'python3 "${RUNNER_TEMP}/patch_dav1d_link.py"\n'
@@ -719,10 +751,10 @@ jobs:
 
           INC_FLAGS="-I${DAV1D_PREFIX}/include"
           LIB_FLAGS="-L${DAV1D_PREFIX}/lib"
-          export CFLAGS="-O3 ${ARMV92_FLAGS} -fno-stack-protector -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS} ${PGO_CFLAGS}"
+          export CFLAGS="-O3 ${ARMV92_FLAGS} -fno-stack-protector -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS}${PGO_CFLAGS}"
           export CXXFLAGS="${CFLAGS}"
           export ASFLAGS="${ARMV92_FLAGS}"
-          export LDFLAGS="-Wl,--strip-debug -Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS} ${PGO_LDFLAGS}"
+          export LDFLAGS="-Wl,--strip-debug -Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS}${PGO_LDFLAGS}"
           export EXTRA_CFLAGS="-flto=full -fno-stack-protector -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           export EXTRA_CXXFLAGS="${EXTRA_CFLAGS}"
           export TAR_OPTIONS="--warning=no-unknown-keyword"
@@ -772,7 +804,7 @@ jobs:
             echo '````'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: audit dav1d linkage, HEVC AArch64 ASM, CABAC inline, config.h, config.mak, ELF alignment, and ARMv9.2-A ops
+      - name: audit dav1d linkage, HEVC/H264 AArch64 ASM, CABAC inline, config.h, config.mak, ELF alignment, and ARMv9.2-A ops
         if: success()
         shell: bash
         run: |
@@ -794,7 +826,7 @@ jobs:
             fi
             echo "=== dav1d archives & build.log link hits ==="
             find . -name "*dav1d*.a" -o -name "*dav1d*.so*" 2>/dev/null | head -n 20 || true
-            grep -nE "whole-archive|libdav1d\.a|dav1d-install|Patched .*a-ffmpeg\.mx\.mk|Removed av_noinline" "$RUNNER_TEMP/debug-logs/build.log" | tail -n 20 || true
+            grep -nE "whole-archive|libdav1d\.a|dav1d-install|Patched .*a-ffmpeg\.mx\.mk|Removed av_noinline|Backported h264qpel" "$RUNNER_TEMP/debug-logs/build.log" | tail -n 20 || true
             for zip_file in output/*.zip; do
               [[ "$zip_file" == *"aio"* ]] && continue
               echo "=== Zip listing: $zip_file ==="
@@ -828,6 +860,13 @@ jobs:
                 "$LLVM_BIN/llvm-nm" --defined-only "$f" 2>/dev/null | grep -E "ff_hevc_(dsp_init_aarch64|sao_.*neon|.*loop_filter.*neon|idct_.*neon|.*i8mm)" | head -n 20 || true
                 if [ "$HEVC_NEON_CNT" -eq 0 ]; then
                   echo "ERROR: Backported HEVC AArch64 NEON symbols missing from $f"
+                  AUDIT_FAIL=1
+                fi
+                echo "=== Backported H.264 Qpel AArch64 Audit ==="
+                H264_QPEL_CNT=$("$LLVM_BIN/llvm-nm" --defined-only "$f" 2>/dev/null | grep -cE "ff_(put|avg)_h264_qpel.*_neon" || true)
+                echo "H.264 Qpel NEON symbols: $H264_QPEL_CNT"
+                if [ "$H264_QPEL_CNT" -eq 0 ]; then
+                  echo "ERROR: H.264 Qpel NEON symbols missing from $f"
                   AUDIT_FAIL=1
                 fi
                 echo "=== H.264/HEVC CABAC Inlining Audit ==="
