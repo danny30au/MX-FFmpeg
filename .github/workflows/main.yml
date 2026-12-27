@@ -2,6 +2,15 @@ name: build custom codecs
 
 on:
   workflow_dispatch:
+    inputs:
+      pgo_mode:
+        description: "PGO build mode"
+        type: choice
+        default: "off"
+        options:
+          - "off"
+          - "generate"
+          - "use"
   push:
     tags:
       - "v*.*.*"
@@ -114,6 +123,42 @@ jobs:
           echo "NDK=$NDK_DIR" >> "$GITHUB_ENV"
           echo "$LLVM_BIN" >> "$GITHUB_PATH"
 
+      - name: configure PGO flags
+        shell: bash
+        env:
+          PGO_MODE: ${{ inputs.pgo_mode || 'off' }}
+        run: |
+          LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          PGO_CFLAGS=""
+          PGO_LDFLAGS=""
+
+          if [ "$PGO_MODE" = "generate" ]; then
+            echo ">>> PGO Mode: GENERATE"
+            PGO_OUT="/sdcard/Download/pgo/mx_%p_%m.profraw"
+            PGO_CFLAGS="-fprofile-generate=${PGO_OUT}"
+            PGO_LDFLAGS="-fprofile-generate=${PGO_OUT}"
+
+          elif [ "$PGO_MODE" = "use" ]; then
+            echo ">>> PGO Mode: USE"
+            PROFDATA="${GITHUB_WORKSPACE}/pgo/mx.profdata"
+            if ls "${GITHUB_WORKSPACE}/pgo/"*.profraw 1>/dev/null 2>&1; then
+              "$LLVM_BIN/llvm-profdata" merge -output="$PROFDATA" "${GITHUB_WORKSPACE}/pgo/"*.profraw
+            fi
+            if [ ! -f "$PROFDATA" ]; then
+              echo "ERROR: $PROFDATA not found and no .profraw files in pgo/"
+              exit 1
+            fi
+            "$LLVM_BIN/llvm-profdata" show --topn=10 "$PROFDATA" | tee "$RUNNER_TEMP/debug-logs/pgo-top10.txt"
+            PGO_CFLAGS="-fprofile-use=${PROFDATA} -Wno-profile-instr-unprofiled -Wno-profile-instr-out-of-date"
+            PGO_LDFLAGS="-fprofile-use=${PROFDATA}"
+          else
+            echo ">>> PGO Mode: OFF"
+          fi
+
+          echo "PGO_MODE=$PGO_MODE" >> "$GITHUB_ENV"
+          echo "PGO_CFLAGS=$PGO_CFLAGS" >> "$GITHUB_ENV"
+          echo "PGO_LDFLAGS=$PGO_LDFLAGS" >> "$GITHUB_ENV"
+
       - name: build static dav1d 1.6.0 with Tensor G5 ARMv9.2-A flags
         shell: bash
         run: |
@@ -139,7 +184,7 @@ jobs:
 
           [built-in options]
           EOF
-            python3 -c "import os, shlex; flags = ['-O3', '-fPIC', '-fomit-frame-pointer', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-signed-zeros', '-fno-trapping-math', '-ffp-contract=fast', '-falign-loops=32', '-falign-functions=64'] + shlex.split(os.environ['ARMV92_FLAGS']); print('c_args = [' + ', '.join(repr(f) for f in flags) + ']')"
+            python3 -c "import os, shlex; flags = ['-O3', '-fPIC', '-fomit-frame-pointer', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-signed-zeros', '-fno-trapping-math', '-ffp-contract=fast', '-falign-loops=32', '-falign-functions=64'] + shlex.split(os.environ['ARMV92_FLAGS']) + shlex.split(os.environ.get('PGO_CFLAGS', '')); print('c_args = [' + ', '.join(repr(f) for f in flags) + ']')"
           } > "$RUNNER_TEMP/aarch64-android.meson"
           meson setup "$DAV1D_BUILD" "$DAV1D_SRC" \
             --cross-file "$RUNNER_TEMP/aarch64-android.meson" \
@@ -225,9 +270,12 @@ jobs:
               print("ERROR: a-ffmpeg.mx.mk not found under build tree", file=sys.stderr)
               sys.exit(1)
 
+          pgo_ldflags = os.environ.get("PGO_LDFLAGS", "").strip()
           link_line = (
               f"LOCAL_LDFLAGS += -Wl,--whole-archive {dav1d_archive} "
-              f"-Wl,--no-whole-archive -Wl,--exclude-libs,libdav1d.a\n"
+              f"-Wl,--no-whole-archive -Wl,--exclude-libs,libdav1d.a"
+              + (f" {pgo_ldflags}" if pgo_ldflags else "")
+              + "\n"
           )
 
           for mk in mk_files:
@@ -398,16 +446,16 @@ jobs:
 
           INC_FLAGS="-I${DAV1D_PREFIX}/include"
           LIB_FLAGS="-L${DAV1D_PREFIX}/lib"
-          export CFLAGS="-O3 ${ARMV92_FLAGS} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS}"
+          export CFLAGS="-O3 ${ARMV92_FLAGS} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS} ${PGO_CFLAGS}"
           export CXXFLAGS="${CFLAGS}"
           export ASFLAGS="${ARMV92_FLAGS}"
-          export LDFLAGS="-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS}"
+          export LDFLAGS="-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS} ${PGO_LDFLAGS}"
           export EXTRA_CFLAGS="-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           export EXTRA_CXXFLAGS="${EXTRA_CFLAGS}"
           export TAR_OPTIONS="--warning=no-unknown-keyword"
           {
             echo "=== Build started: $(date -u +%Y-%m-%dT%H:%M:%SZ) ==="
-            env | sort | grep -E '^(NDK|ANDROID_NDK|DAV1D|PKG_CONFIG|TAR_OPTIONS|CFLAGS|CXXFLAGS|ASFLAGS|EXTRA_|LDFLAGS)' || true
+            env | sort | grep -E '^(NDK|ANDROID_NDK|DAV1D|PKG_CONFIG|TAR_OPTIONS|PGO_|CFLAGS|CXXFLAGS|ASFLAGS|EXTRA_|LDFLAGS)' || true
           } > "$RUNNER_TEMP/debug-logs/env.txt"
           touch "$RUNNER_TEMP/build_start"
           set +e
@@ -503,6 +551,16 @@ jobs:
                 strings "$f" | grep -E "1\.6\.0|libdav1d" | head -n 15 || true
                 echo "=== PT_LOAD Alignment (expect 0x4000) ==="
                 "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10 || true
+                echo "=== PGO Symbol Audit (mode: ${PGO_MODE:-off}) ==="
+                PGO_SYMS=$("$LLVM_BIN/llvm-readelf" -s "$f" 2>/dev/null | grep -c "__llvm_profile" || true)
+                echo "__llvm_profile symbol count: $PGO_SYMS"
+                if [ "${PGO_MODE:-off}" = "generate" ] && [ "$PGO_SYMS" -eq 0 ]; then
+                  echo "ERROR: Expected __llvm_profile symbols in PGO generate mode!"
+                  AUDIT_FAIL=1
+                elif [ "${PGO_MODE:-off}" != "generate" ] && [ "$PGO_SYMS" -gt 0 ]; then
+                  echo "ERROR: Leftover __llvm_profile symbols found in ${PGO_MODE:-off} mode!"
+                  AUDIT_FAIL=1
+                fi
                 "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
                 echo "=== ARMv9.2-A Codec Instruction Audit ==="
                 echo "DotProd/I8MM ops (sdot/udot/usdot/sudot/mmla): $(grep -cE '[[:space:]](sdot|udot|usdot|sudot|smmla|ummla|usmmla)[[:space:]]' /tmp/disasm.txt || true)"
@@ -617,7 +675,7 @@ jobs:
         uses: actions/upload-artifact@v4
         if: success()
         with:
-          name: artifact-arm64
+          name: artifact-arm64-${{ inputs.pgo_mode || 'off' }}
           path: |
             output/*.zip
             !output/aio*.zip
