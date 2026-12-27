@@ -306,9 +306,10 @@ jobs:
 
           log_lines = [f"=== Applying HEVC AArch64 NEON/I8MM backport into {ff_dir} ==="]
 
-          # 1. Update libavutil/aarch64/asm.S and enable HAVE_I8MM / HAVE_DOTPROD
+          # 1. Copy upstream asm.S to an isolated hevc_asm.S so 4.2's libswscale/aarch64/hscale.S
+          #    (which still uses x18/w18) is unaffected by upstream's do_not_use_x18 guard
           src_asm = upstream / "libavutil/aarch64/asm.S"
-          dst_asm = ff_dir / "libavutil/aarch64/asm.S"
+          dst_asm = ff_dir / "libavutil/aarch64/hevc_asm.S"
           asm_text = src_asm.read_text(encoding="utf-8")
           isa_defs = (
               "\n#ifndef HAVE_I8MM\n#define HAVE_I8MM 1\n#endif\n"
@@ -316,14 +317,16 @@ jobs:
           )
           asm_text = asm_text.replace('#include "config.h"', '#include "config.h"' + isa_defs, 1)
           dst_asm.write_text(asm_text, encoding="utf-8")
-          log_lines.append(f"Updated {dst_asm} (with HAVE_I8MM=1, HAVE_DOTPROD=1)")
+          log_lines.append(f"Copied upstream asm.S -> {dst_asm} (isolated from 4.2 libswscale)")
 
-          # 2. Copy upstream neon.S to an isolated hevc_neon.S so 4.2's vp9lpf_16bpp_neon.S
-          #    does not collide on duplicate macros (e.g., transpose_4x8H)
+          # 2. Copy upstream neon.S to an isolated hevc_neon.S (pointing at hevc_asm.S) so 4.2's
+          #    vp9lpf_16bpp_neon.S does not collide on duplicate macros (e.g., transpose_4x8H)
           src_neon = upstream / "libavcodec/aarch64/neon.S"
           has_hevc_neon = False
           if src_neon.is_file():
-              shutil.copy2(src_neon, ff_dir / "libavcodec/aarch64/hevc_neon.S")
+              neon_text = src_neon.read_text(encoding="utf-8")
+              neon_text = re.sub(r'(#\s*include\s+"(?:[^"]*/)?)(asm\.S")', r'\1hevc_\2', neon_text)
+              (ff_dir / "libavcodec/aarch64/hevc_neon.S").write_text(neon_text, encoding="utf-8")
               has_hevc_neon = True
               log_lines.append("Copied upstream neon.S -> libavcodec/aarch64/hevc_neon.S (isolated from 4.2 VP9)")
 
@@ -332,9 +335,11 @@ jobs:
           for f in sorted((upstream / "libavcodec/aarch64").glob("hevcdsp*")):
               if f.is_file():
                   dst_file = ff_dir / "libavcodec/aarch64" / f.name
-                  if has_hevc_neon and f.suffix == ".S":
+                  if f.suffix == ".S":
                       text = f.read_text(encoding="utf-8")
-                      text = re.sub(r'(#\s*include\s+")(?:libavcodec/aarch64/)?neon\.S(")', r'\1hevc_neon.S\2', text)
+                      text = re.sub(r'(#\s*include\s+"(?:[^"]*/)?)(asm\.S")', r'\1hevc_\2', text)
+                      if has_hevc_neon:
+                          text = re.sub(r'(#\s*include\s+"(?:[^"]*/)?)(neon\.S")', r'\1hevc_\2', text)
                       dst_file.write_text(text, encoding="utf-8")
                   else:
                       shutil.copy2(f, dst_file)
