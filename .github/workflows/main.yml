@@ -276,7 +276,7 @@ jobs:
           } | tee "$RUNNER_TEMP/debug-logs/hevc-backport.txt"
           echo "FFMPEG_UPSTREAM=$FFMPEG_UPSTREAM" >> "$GITHUB_ENV"
 
-      - name: patch build.sh hooks for dav1d 1.6.0, HEVC AArch64 backport, whole-archive linkage, ffmpeg patches, and ARMv9.2-A
+      - name: patch build.sh hooks for dav1d 1.6.0, HEVC AArch64 backport, CABAC inline, whole-archive linkage, ffmpeg patches, and ARMv9.2-A
         shell: bash
         run: |
           cat > "$RUNNER_TEMP/scrub_ffmpeg_script.py" <<'PY'
@@ -289,6 +289,43 @@ jobs:
           t = re.sub(r"(?<!\w)-O2(?!\w)", "-O3", t)
           t = re.sub(r"-fstack-protector(?:-[a-zA-Z0-9_-]+)?", "-fno-stack-protector", t)
           p.write_text(t, encoding="utf-8")
+          PY
+
+          cat > "$RUNNER_TEMP/patch_cabac_inline.py" <<'PY'
+          import os, pathlib, re, sys
+
+          marker = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / ".cabac_inlined"
+          if marker.exists():
+              print("=== [CI] CABAC inline patch already applied ===")
+              sys.exit(0)
+
+          ff_dir = next(
+              (p for p in (pathlib.Path("ffmpeg"), pathlib.Path("src/jni/ffmpeg"))
+               if (p / "libavcodec/cabac_functions.h").is_file()),
+              None,
+          )
+          if not ff_dir:
+              print("ERROR: libavcodec/cabac_functions.h not found", file=sys.stderr)
+              sys.exit(1)
+
+          cabac_h = ff_dir / "libavcodec/cabac_functions.h"
+          text = cabac_h.read_text(encoding="utf-8")
+
+          pattern = re.compile(
+              r"(?m)^([^\n]*)\bav_noinline\b[ \t]*((?:\r?\n[ \t]*)?[^\n;{}]*\bget_cabac_noinline\s*\()"
+          )
+          m = pattern.search(text)
+          if not m:
+              print("ERROR: Could not find av_noinline on get_cabac_noinline in cabac_functions.h", file=sys.stderr)
+              sys.exit(1)
+
+          updated = text[:m.start()] + m.group(1) + m.group(2) + text[m.end():]
+          cabac_h.write_text(updated, encoding="utf-8")
+          print(f"=== [CI] Removed av_noinline from get_cabac_noinline in {cabac_h} ===")
+          for line in updated.splitlines():
+              if "get_cabac_noinline" in line:
+                  print("  -> " + line.strip())
+          marker.touch()
           PY
 
           cat > "$RUNNER_TEMP/backport_hevc_aarch64.py" <<'PY'
@@ -590,6 +627,7 @@ jobs:
 
           ffmpeg_hook = (
               'python3 "${RUNNER_TEMP}/backport_hevc_aarch64.py"\n'
+              'python3 "${RUNNER_TEMP}/patch_cabac_inline.py"\n'
               'find . -name "build-ffmpeg.sh" -exec python3 "${RUNNER_TEMP}/scrub_ffmpeg_script.py" {} +\n'
               'python3 "${RUNNER_TEMP}/patch_dav1d_link.py"\n'
           )
@@ -734,7 +772,7 @@ jobs:
             echo '````'
           } >> "$GITHUB_STEP_SUMMARY"
 
-      - name: audit dav1d linkage, HEVC AArch64 ASM, config.h, config.mak, ELF alignment, and ARMv9.2-A ops
+      - name: audit dav1d linkage, HEVC AArch64 ASM, CABAC inline, config.h, config.mak, ELF alignment, and ARMv9.2-A ops
         if: success()
         shell: bash
         run: |
@@ -756,7 +794,7 @@ jobs:
             fi
             echo "=== dav1d archives & build.log link hits ==="
             find . -name "*dav1d*.a" -o -name "*dav1d*.so*" 2>/dev/null | head -n 20 || true
-            grep -nE "whole-archive|libdav1d\.a|dav1d-install|Patched .*a-ffmpeg\.mx\.mk" "$RUNNER_TEMP/debug-logs/build.log" | tail -n 20 || true
+            grep -nE "whole-archive|libdav1d\.a|dav1d-install|Patched .*a-ffmpeg\.mx\.mk|Removed av_noinline" "$RUNNER_TEMP/debug-logs/build.log" | tail -n 20 || true
             for zip_file in output/*.zip; do
               [[ "$zip_file" == *"aio"* ]] && continue
               echo "=== Zip listing: $zip_file ==="
@@ -791,6 +829,14 @@ jobs:
                 if [ "$HEVC_NEON_CNT" -eq 0 ]; then
                   echo "ERROR: Backported HEVC AArch64 NEON symbols missing from $f"
                   AUDIT_FAIL=1
+                fi
+                echo "=== H.264/HEVC CABAC Inlining Audit ==="
+                CABAC_SYMS=$("$LLVM_BIN/llvm-nm" --defined-only "$f" 2>/dev/null | grep "get_cabac_noinline" || true)
+                if [ -n "$CABAC_SYMS" ]; then
+                  echo "$CABAC_SYMS"
+                  echo "(partial inline: Clang kept out-of-line copy for cold callers)"
+                else
+                  echo "none (fully inlined by Clang + Full LTO)"
                 fi
                 echo "=== Embedded dav1d version strings ==="
                 strings "$f" | grep -E "1\.6\.0|libdav1d" | head -n 15 || true
