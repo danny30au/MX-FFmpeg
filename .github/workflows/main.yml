@@ -34,7 +34,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: install build tools
-        run: sudo apt update && sudo apt install -y nasm meson ninja-build pkg-config patch unzip file curl git
+        run: sudo apt update && sudo apt install -y nasm meson ninja-build pkg-config patch unzip zip file curl git
 
       - name: download and set up NDK r31 Beta 1
         shell: bash
@@ -237,7 +237,7 @@ jobs:
 
           [built-in options]
           EOF
-            python3 -c "import os, shlex; flags = ['-O3', '-fPIC', '-fomit-frame-pointer', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-signed-zeros', '-fno-trapping-math', '-ffp-contract=fast', '-falign-loops=32', '-falign-functions=64'] + shlex.split(os.environ['ARMV92_FLAGS']) + shlex.split(os.environ.get('PGO_CFLAGS', '')); print('c_args = [' + ', '.join(repr(f) for f in flags) + ']')"
+            python3 -c "import os, shlex; flags = ['-O3', '-fPIC', '-fomit-frame-pointer', '-fno-stack-protector', '-ffunction-sections', '-fdata-sections', '-fno-math-errno', '-fno-signed-zeros', '-fno-trapping-math', '-ffp-contract=fast', '-falign-loops=32', '-falign-functions=64'] + shlex.split(os.environ['ARMV92_FLAGS']) + shlex.split(os.environ.get('PGO_CFLAGS', '')); print('c_args = [' + ', '.join(repr(f) for f in flags) + ']')"
           } > "$RUNNER_TEMP/aarch64-android.meson"
           meson setup "$DAV1D_BUILD" "$DAV1D_SRC" \
             --cross-file "$RUNNER_TEMP/aarch64-android.meson" \
@@ -287,6 +287,7 @@ jobs:
           flags = os.environ["ARMV92_FLAGS"]
           t = re.sub(r"-march=armv8[0-9a-zA-Z.+_-]*", flags, t)
           t = re.sub(r"(?<!\w)-O2(?!\w)", "-O3", t)
+          t = re.sub(r"-fstack-protector(?:-[a-zA-Z0-9_-]+)?", "-fno-stack-protector", t)
           p.write_text(t, encoding="utf-8")
           PY
 
@@ -498,7 +499,7 @@ jobs:
           pgo_flush_obj = os.environ.get("PGO_FLUSH_OBJ", "").strip()
           extra_pgo = " ".join(x for x in (pgo_flush_obj, pgo_ldflags) if x)
           link_line = (
-              f"LOCAL_LDFLAGS += -Wl,--whole-archive {dav1d_archive} "
+              f"LOCAL_LDFLAGS += -Wl,--strip-debug -Wl,--whole-archive {dav1d_archive} "
               f"-Wl,--no-whole-archive -Wl,--exclude-libs,libdav1d.a"
               + (f" {extra_pgo}" if extra_pgo else "")
               + "\n"
@@ -653,10 +654,17 @@ jobs:
                       if not sep or key not in ("CFLAGS", "ASFLAGS", "LDFLAGS"):
                           out_lines.append(line)
                           continue
-                      tokens = [t for t in val.split() if not t.startswith("-march=armv8") and t != "-O2"]
+                      tokens = [
+                          t for t in val.split()
+                          if not t.startswith("-march=armv8")
+                          and t != "-O2"
+                          and not t.startswith("-fstack-protector")
+                      ]
                       if key in ("CFLAGS", "ASFLAGS"):
                           if "-O3" not in tokens:
                               tokens = ["-O3"] + tokens
+                          if key == "CFLAGS" and "-fno-stack-protector" not in tokens:
+                              tokens.append("-fno-stack-protector")
                           for fl in flags:
                               if fl not in tokens:
                                   tokens.append(fl)
@@ -673,11 +681,11 @@ jobs:
 
           INC_FLAGS="-I${DAV1D_PREFIX}/include"
           LIB_FLAGS="-L${DAV1D_PREFIX}/lib"
-          export CFLAGS="-O3 ${ARMV92_FLAGS} -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS} ${PGO_CFLAGS}"
+          export CFLAGS="-O3 ${ARMV92_FLAGS} -fno-stack-protector -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS} ${PGO_CFLAGS}"
           export CXXFLAGS="${CFLAGS}"
           export ASFLAGS="${ARMV92_FLAGS}"
-          export LDFLAGS="-Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS} ${PGO_LDFLAGS}"
-          export EXTRA_CFLAGS="-flto=full -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
+          export LDFLAGS="-Wl,--strip-debug -Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS} ${PGO_LDFLAGS}"
+          export EXTRA_CFLAGS="-flto=full -fno-stack-protector -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           export EXTRA_CXXFLAGS="${EXTRA_CFLAGS}"
           export TAR_OPTIONS="--warning=no-unknown-keyword"
           {
@@ -743,8 +751,8 @@ jobs:
             if [ -n "$CONFIG_MAK" ]; then
               echo "=== FFmpeg config.mak compiler flags ($CONFIG_MAK) ==="
               grep -E "^(OPTFLAGS|CFLAGS|ASFLAGS|LDFLAGS)=" "$CONFIG_MAK" || true
-              echo "=== Remaining armv8 / -O2 matches in config.mak ==="
-              grep -nE "armv8| -O2( |$)" "$CONFIG_MAK" || echo "none"
+              echo "=== Remaining armv8 / -O2 / stack-protector matches in config.mak ==="
+              grep -nE "armv8| -O2( |$)|-fstack-protector" "$CONFIG_MAK" || echo "none"
             fi
             echo "=== dav1d archives & build.log link hits ==="
             find . -name "*dav1d*.a" -o -name "*dav1d*.so*" 2>/dev/null | head -n 20 || true
@@ -823,6 +831,42 @@ jobs:
             echo '````'
           } >> "$GITHUB_STEP_SUMMARY"
           exit "$AUDIT_FAIL"
+
+      - name: strip final codec binary (release builds)
+        if: success()
+        shell: bash
+        run: |
+          if [ "${PGO_MODE:-off}" = "generate" ]; then
+            echo "Skipping --strip-unneeded in PGO generate mode (debug info already stripped at link time)."
+            exit 0
+          fi
+          LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          {
+            for zip_file in output/*.zip; do
+              [[ "$zip_file" == *"aio"* ]] && continue
+              echo "=== Stripping $zip_file ==="
+              rm -rf strip_work && mkdir -p strip_work
+              unzip -q "$zip_file" -d strip_work/
+              for f in strip_work/libffmpeg.mx.so*; do
+                [ -e "$f" ] || continue
+                echo "Before: $(ls -lh "$f")"
+                "$LLVM_BIN/llvm-strip" --strip-unneeded "$f"
+                echo "After:  $(ls -lh "$f")"
+                file "$f"
+                "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 6 || true
+              done
+              rm -f "$zip_file"
+              (cd strip_work && zip -q -9 "../$zip_file" *)
+              rm -rf strip_work
+              unzip -l "$zip_file"
+            done
+          } 2>&1 | tee "$RUNNER_TEMP/debug-logs/strip.txt"
+          {
+            echo "## Post-Audit Strip"
+            echo '````text'
+            cat "$RUNNER_TEMP/debug-logs/strip.txt" || true
+            echo '````'
+          } >> "$GITHUB_STEP_SUMMARY"
 
       - name: collect failure diagnostics and summary
         if: failure()
