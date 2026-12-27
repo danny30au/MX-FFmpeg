@@ -131,12 +131,63 @@ jobs:
           LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
           PGO_CFLAGS=""
           PGO_LDFLAGS=""
+          PGO_FLUSH_OBJ=""
 
           if [ "$PGO_MODE" = "generate" ]; then
             echo ">>> PGO Mode: GENERATE"
             PGO_OUT="/sdcard/Android/data/com.mxtech.videoplayer.ad/files/pgo"
             PGO_CFLAGS="-fprofile-generate=${PGO_OUT}"
             PGO_LDFLAGS="-fprofile-generate=${PGO_OUT}"
+
+            cat > "$RUNNER_TEMP/pgo_flush.c" <<'CEOF'
+          #include <pthread.h>
+          #include <signal.h>
+          #include <stdio.h>
+          #include <sys/stat.h>
+          #include <unistd.h>
+
+          extern int __llvm_profile_write_file(void);
+          extern void __llvm_profile_set_filename(const char *Name);
+
+          static volatile sig_atomic_t g_flush_now = 0;
+
+          static void pgo_sig_handler(int sig) {
+              (void)sig;
+              g_flush_now = 1;
+          }
+
+          static void *pgo_flush_thread(void *arg) {
+              (void)arg;
+              const char *dir = "/sdcard/Android/data/com.mxtech.videoplayer.ad/files/pgo";
+              char path[256];
+              mkdir(dir, 0777);
+              snprintf(path, sizeof(path), "%s/mx_%d.profraw", dir, (int)getpid());
+              __llvm_profile_set_filename(path);
+
+              for (;;) {
+                  for (int i = 0; i < 15; i++) {
+                      sleep(1);
+                      if (g_flush_now) {
+                          g_flush_now = 0;
+                          break;
+                      }
+                  }
+                  __llvm_profile_write_file();
+              }
+              return NULL;
+          }
+
+          __attribute__((constructor, used))
+          static void pgo_flush_init(void) {
+              signal(SIGUSR1, pgo_sig_handler);
+              pthread_t tid;
+              if (pthread_create(&tid, NULL, pgo_flush_thread, NULL) == 0) {
+                  pthread_detach(tid);
+              }
+          }
+          CEOF
+            "$LLVM_BIN/aarch64-linux-android23-clang" -O2 -fPIC -c "$RUNNER_TEMP/pgo_flush.c" -o "$RUNNER_TEMP/pgo_flush.o"
+            PGO_FLUSH_OBJ="$RUNNER_TEMP/pgo_flush.o"
 
           elif [ "$PGO_MODE" = "use" ]; then
             echo ">>> PGO Mode: USE"
@@ -158,6 +209,7 @@ jobs:
           echo "PGO_MODE=$PGO_MODE" >> "$GITHUB_ENV"
           echo "PGO_CFLAGS=$PGO_CFLAGS" >> "$GITHUB_ENV"
           echo "PGO_LDFLAGS=$PGO_LDFLAGS" >> "$GITHUB_ENV"
+          echo "PGO_FLUSH_OBJ=$PGO_FLUSH_OBJ" >> "$GITHUB_ENV"
 
       - name: build static dav1d 1.6.0 with Tensor G5 ARMv9.2-A flags
         shell: bash
@@ -271,10 +323,12 @@ jobs:
               sys.exit(1)
 
           pgo_ldflags = os.environ.get("PGO_LDFLAGS", "").strip()
+          pgo_flush_obj = os.environ.get("PGO_FLUSH_OBJ", "").strip()
+          extra_pgo = " ".join(x for x in (pgo_flush_obj, pgo_ldflags) if x)
           link_line = (
               f"LOCAL_LDFLAGS += -Wl,--whole-archive {dav1d_archive} "
               f"-Wl,--no-whole-archive -Wl,--exclude-libs,libdav1d.a"
-              + (f" {pgo_ldflags}" if pgo_ldflags else "")
+              + (f" {extra_pgo}" if extra_pgo else "")
               + "\n"
           )
 
