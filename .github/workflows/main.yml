@@ -510,7 +510,12 @@ jobs:
                   if has_hevc_neon:
                       text = re.sub(r'(#\s*include\s+"(?:[^"]*/)?)(neon\.S")', r'\1hevc_\2', text)
               else:
-                  text = re.sub(r"\bconst\s+((?:u?int(?:8|16|32|64)_t|int|void)\s*\*)", r"\1", text)
+                  # Preserve `const uint8_t *` prototypes; cast pixels_tab assignments to qpel_mc_func
+                  text = re.sub(
+                      r"(c->(?:put|avg)_h264_qpel_pixels_tab\[[^\]]+\]\[[^\]]+\]\s*=\s*)([^;]+);",
+                      r"\1(qpel_mc_func)(\2);",
+                      text,
+                  )
               dst.write_text(text, encoding="utf-8")
               print(f"=== [CI] Backported {name} from {upstream.name} ===")
 
@@ -751,10 +756,10 @@ jobs:
 
           INC_FLAGS="-I${DAV1D_PREFIX}/include"
           LIB_FLAGS="-L${DAV1D_PREFIX}/lib"
-          export CFLAGS="-O3 ${ARMV92_FLAGS} -fno-stack-protector -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS}${PGO_CFLAGS}"
+          export CFLAGS="-O3 ${ARMV92_FLAGS} -fno-stack-protector -ffunction-sections -fdata-sections -fomit-frame-pointer -fno-signed-zeros -fno-trapping-math ${INC_FLAGS} ${PGO_CFLAGS}"
           export CXXFLAGS="${CFLAGS}"
           export ASFLAGS="${ARMV92_FLAGS}"
-          export LDFLAGS="-Wl,--strip-debug -Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS}${PGO_LDFLAGS}"
+          export LDFLAGS="-Wl,--strip-debug -Wl,--gc-sections -Wl,--icf=all -Wl,-Bsymbolic -Wl,-O3 -Wl,--lto-O3 -Wl,-z,max-page-size=16384 -Wl,--undefined-version ${LIB_FLAGS} ${PGO_LDFLAGS}"
           export EXTRA_CFLAGS="-flto=full -fno-stack-protector -fno-semantic-interposition -ffp-contract=fast -fno-math-errno -falign-loops=32 -falign-functions=64"
           export EXTRA_CXXFLAGS="${EXTRA_CFLAGS}"
           export TAR_OPTIONS="--warning=no-unknown-keyword"
