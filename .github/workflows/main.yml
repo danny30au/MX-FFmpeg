@@ -207,10 +207,23 @@ jobs:
           debug_dir = pathlib.Path(os.environ.get("RUNNER_TEMP", "/tmp")) / "debug-logs" / "scripts"
           debug_dir.mkdir(parents=True, exist_ok=True)
 
-          mk_files = sorted(pathlib.Path(".").rglob("a-ffmpeg.mx.mk"))
+          roots = [pathlib.Path(".")]
+          ws = os.environ.get("GITHUB_WORKSPACE")
+          if ws and pathlib.Path(ws).resolve() != pathlib.Path(".").resolve():
+              roots.append(pathlib.Path(ws))
+
+          seen = set()
+          mk_files = []
+          for r in roots:
+              for mk in r.rglob("a-ffmpeg.mx.mk"):
+                  rp = str(mk.resolve())
+                  if rp not in seen:
+                      seen.add(rp)
+                      mk_files.append(mk)
+
           if not mk_files:
-              print("WARNING: a-ffmpeg.mx.mk not found under current directory", file=sys.stderr)
-              sys.exit(0)
+              print("ERROR: a-ffmpeg.mx.mk not found under build tree", file=sys.stderr)
+              sys.exit(1)
 
           link_line = (
               f"LOCAL_LDFLAGS += -Wl,--whole-archive {dav1d_archive} "
@@ -226,15 +239,17 @@ jobs:
 
               cleaned_lines = []
               for line in text.splitlines(keepends=True):
-                  if re.match(r"^[ \t]*LOCAL_STATIC_LIBRARIES\b", line):
+                  if re.match(r"^[ \t]*LOCAL_(?:WHOLE_)?STATIC_LIBRARIES\b", line):
                       line = re.sub(r"\b(?:lib)?dav1d\b", "", line)
+                  if re.match(r"^[ \t]*LOCAL_(?:LDFLAGS|LDLIBS)\b", line):
+                      line = re.sub(r"(?:^|[ \t])-ldav1d\b", "", line)
                   cleaned_lines.append(line)
               cleaned = "".join(cleaned_lines)
 
               matches = list(re.finditer(r"(?m)^[ \t]*include[ \t]+\$\(BUILD_SHARED_LIBRARY\).*$", cleaned))
               if not matches:
-                  print(f"WARNING: No BUILD_SHARED_LIBRARY line found in {mk}", file=sys.stderr)
-                  continue
+                  print(f"ERROR: No BUILD_SHARED_LIBRARY line found in {mk}", file=sys.stderr)
+                  sys.exit(1)
 
               target = matches[-1]
               patched = cleaned[:target.start()] + link_line + cleaned[target.start():]
@@ -442,6 +457,7 @@ jobs:
         run: |
           mkdir -p "$RUNNER_TEMP/debug-logs"
           LLVM_BIN="$ANDROID_NDK_HOME/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          AUDIT_FAIL=0
           {
             CONFIG_H=$(find . -name "config.h" -ipath "*ffmpeg*" -not -path "*compat*" | head -n 1 || true)
             if [ -n "$CONFIG_H" ]; then
@@ -470,23 +486,40 @@ jobs:
                 file "$f"
                 echo "=== Dynamic NEEDED & SONAME ==="
                 "$LLVM_BIN/llvm-readelf" -d "$f" | grep -E "NEEDED|SONAME" || true
-                echo "=== Undefined dav1d symbols (expect none) ==="
-                "$LLVM_BIN/llvm-nm" -u "$f" 2>/dev/null | grep -i "dav1d" || echo "none (all resolved statically)"
-                echo "=== Defined dav1d API symbols ==="
+                echo "=== Undefined dav1d symbols (GATE: must be none) ==="
+                UNDEF_DAV1D=$("$LLVM_BIN/llvm-nm" -u "$f" 2>/dev/null | grep -i "dav1d" || true)
+                if [ -n "$UNDEF_DAV1D" ]; then
+                  echo "$UNDEF_DAV1D"
+                  echo "ERROR: Unresolved dav1d symbols remain in $f"
+                  AUDIT_FAIL=1
+                else
+                  echo "none (all resolved statically)"
+                fi
+                echo "=== Dynamic .dynsym dav1d exports (expect none with --exclude-libs) ==="
+                "$LLVM_BIN/llvm-nm" -D --defined-only "$f" 2>/dev/null | grep -i "dav1d" | head -n 10 || echo "none (hidden internally)"
+                echo "=== Defined dav1d API symbols in .symtab ==="
                 "$LLVM_BIN/llvm-nm" --defined-only "$f" 2>/dev/null | grep -iE "dav1d_(open|close|version|send_data|get_picture|default_settings)" | head -n 15 || true
                 echo "=== Embedded dav1d version strings ==="
                 strings "$f" | grep -E "1\.6\.0|libdav1d" | head -n 15 || true
                 echo "=== PT_LOAD Alignment (expect 0x4000) ==="
                 "$LLVM_BIN/llvm-readelf" -l "$f" | grep -E "LOAD|Align" | head -n 10 || true
                 "$LLVM_BIN/llvm-objdump" -d "$f" > /tmp/disasm.txt
-                echo "DotProd/I8MM ops:    $(grep -cE '[[:space:]](sdot|udot|smmla|ummla|usmmla)[[:space:]]' /tmp/disasm.txt || true)"
-                echo "SVE/SVE2 ops:        $(grep -cE '[[:space:],]z[0-9]+\.' /tmp/disasm.txt || true)"
-                echo "FP16FML/BitPerm ops: $(grep -cE '[[:space:]](fmlal|fmlsl|fmlal2|fmlsl2|bdep|bext|bgrp)[[:space:]]' /tmp/disasm.txt || true)"
-                echo "AES/SHA3/SM4 ops:    $(grep -cE '[[:space:]](aesd|aese|aesimc|aesmc|rax1|sm4e|sm4ekey)[[:space:]]' /tmp/disasm.txt || true)"
+                echo "=== ARMv9.2-A Codec Instruction Audit ==="
+                echo "DotProd/I8MM ops (sdot/udot/usdot/sudot/mmla): $(grep -cE '[[:space:]](sdot|udot|usdot|sudot|smmla|ummla|usmmla)[[:space:]]' /tmp/disasm.txt || true)"
+                echo "SVE/SVE2 ops (z0-z31 registers):               $(grep -cE '[[:space:],]z[0-9]+\.' /tmp/disasm.txt || true)"
+                echo "FP16FML/BitPerm (info only, expected 0):       $(grep -cE '[[:space:]](fmlal|fmlsl|fmlal2|fmlsl2|bdep|bext|bgrp)[[:space:]]' /tmp/disasm.txt || true)"
+                echo "AES/SHA3/SM4 in codec (info only, expected 0): $(grep -cE '[[:space:]](aesd|aese|aesimc|aesmc|rax1|sm4e|sm4ekey)[[:space:]]' /tmp/disasm.txt || true)"
                 rm -f /tmp/disasm.txt
               done
               rm -rf verify_work
             done
+            LIBCRYPTO=$(find src -name "libcrypto.a" | head -n 1 || true)
+            if [ -n "$LIBCRYPTO" ]; then
+              echo "=== OpenSSL libcrypto.a hardware crypto check ($LIBCRYPTO) ==="
+              "$LLVM_BIN/llvm-objdump" -d "$LIBCRYPTO" > /tmp/crypto_disasm.txt
+              echo "OpenSSL AES/SHA ASM ops: $(grep -cE '[[:space:]](aesd|aese|aesimc|aesmc|sha1|sha256|sha512|pmull)[[:space:]]' /tmp/crypto_disasm.txt || true)"
+              rm -f /tmp/crypto_disasm.txt
+            fi
           } 2>&1 | tee "$RUNNER_TEMP/debug-logs/audit.txt"
           {
             echo "## Build Audit"
@@ -494,6 +527,7 @@ jobs:
             tail -c 30000 "$RUNNER_TEMP/debug-logs/audit.txt" || true
             echo '````'
           } >> "$GITHUB_STEP_SUMMARY"
+          exit "$AUDIT_FAIL"
 
       - name: collect failure diagnostics and summary
         if: failure()
