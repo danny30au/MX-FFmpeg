@@ -134,7 +134,7 @@ jobs:
 
           if [ "$PGO_MODE" = "generate" ]; then
             echo ">>> PGO Mode: GENERATE"
-            PGO_OUT="/sdcard/Android/data/com.mxtech.videoplayer.ad/files/mx_%p.profraw"
+            PGO_OUT="/sdcard/Android/data/com.mxtech.videoplayer.ad/files/pgo"
             PGO_CFLAGS="-fprofile-generate=${PGO_OUT}"
             PGO_LDFLAGS="-fprofile-generate=${PGO_OUT}"
 
