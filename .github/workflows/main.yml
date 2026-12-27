@@ -318,17 +318,26 @@ jobs:
           dst_asm.write_text(asm_text, encoding="utf-8")
           log_lines.append(f"Updated {dst_asm} (with HAVE_I8MM=1, HAVE_DOTPROD=1)")
 
-          # 2. Update libavcodec/aarch64/neon.S if present upstream
+          # 2. Copy upstream neon.S to an isolated hevc_neon.S so 4.2's vp9lpf_16bpp_neon.S
+          #    does not collide on duplicate macros (e.g., transpose_4x8H)
           src_neon = upstream / "libavcodec/aarch64/neon.S"
+          has_hevc_neon = False
           if src_neon.is_file():
-              shutil.copy2(src_neon, ff_dir / "libavcodec/aarch64/neon.S")
-              log_lines.append("Copied libavcodec/aarch64/neon.S")
+              shutil.copy2(src_neon, ff_dir / "libavcodec/aarch64/hevc_neon.S")
+              has_hevc_neon = True
+              log_lines.append("Copied upstream neon.S -> libavcodec/aarch64/hevc_neon.S (isolated from 4.2 VP9)")
 
           # 3. Copy all hevcdsp* files from upstream libavcodec/aarch64/
           copied_files = []
           for f in sorted((upstream / "libavcodec/aarch64").glob("hevcdsp*")):
               if f.is_file():
-                  shutil.copy2(f, ff_dir / "libavcodec/aarch64" / f.name)
+                  dst_file = ff_dir / "libavcodec/aarch64" / f.name
+                  if has_hevc_neon and f.suffix == ".S":
+                      text = f.read_text(encoding="utf-8")
+                      text = re.sub(r'(#\s*include\s+")(?:libavcodec/aarch64/)?neon\.S(")', r'\1hevc_neon.S\2', text)
+                      dst_file.write_text(text, encoding="utf-8")
+                  else:
+                      shutil.copy2(f, dst_file)
                   copied_files.append(f.name)
           if "hevcdsp_init_aarch64.c" not in copied_files:
               print("ERROR: hevcdsp_init_aarch64.c not found in upstream checkout", file=sys.stderr)
